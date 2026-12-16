@@ -1,0 +1,95 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><title>Локальный Телемост</title>
+<main id="stage"><button id="proceed">Продолжить в браузере</button></main>
+<script>
+const scenario = 'SCENARIO';
+const stage = document.querySelector('#stage');
+const later = (ms, fn) => setTimeout(fn, ms);
+document.querySelector('#proceed').onclick = () => {
+    stage.innerHTML = '<button data-testid="turn-off-mic-button">Микрофон</button>' +
+        '<button data-testid="turn-off-camera-button">Камера</button>' +
+        '<button data-testid="enter-conference-button">Подключиться</button>';
+    for (const b of stage.querySelectorAll('[data-testid^="turn-off"]'))
+        b.onclick = () => b.dataset.testid = scenario === 'unknown-device' ? 'unknown' :
+            b.dataset.testid.replace('turn-off', 'turn-on');
+    stage.lastChild.onclick = () => {
+        if (stage.querySelectorAll('[data-testid^="turn-on"]').length !== 2)
+            throw Error('Включённое устройство!');
+        stage.innerHTML = '<button data-testid="end-call-alt-button">Выйти</button>';
+        const hiddenCounter = {
+            'hidden-counter-parent': '<div hidden><button data-testid="participants-button"><b class="badge_x">1</b></button></div>',
+            'hidden-counter-badge': '<button data-testid="participants-button"><b class="badge_x" hidden>1</b></button>',
+            'invisible-counter-badge': '<button data-testid="participants-button"><b class="badge_x" style="visibility:hidden">1</b></button>',
+            'transparent-counter-parent': '<div style="opacity:0"><button data-testid="participants-button"><b class="badge_x">1</b></button></div>',
+        }[scenario];
+        if (hiddenCounter) {
+            stage.insertAdjacentHTML('beforeend', hiddenCounter);
+            return;
+        }
+        if (scenario !== 'toolbar-only')
+            stage.insertAdjacentHTML('beforeend', '<p>Вы в комнате ожидания...</p>' +
+                '<button data-testid="participants-button"><b class="badge_x">1</b></button>');
+        if (scenario.startsWith('reconnect-')) {
+            tone(1301, 0.33);
+            if (scenario === 'reconnect-denied')
+                later(140, () => stage.innerHTML = '<h1>Организатор отклонил ваш запрос</h1>');
+            else if (scenario !== 'reconnect-timeout') later(450, room);
+            return;
+        }
+        if (!['admission-timeout', 'toolbar-only'].includes(scenario)) later(450, room);
+    };
+};
+function tone(hz, seconds) {
+    const audio = new AudioContext();
+    const osc = audio.createOscillator();
+    osc.frequency.value = hz;
+    osc.connect(audio.destination);
+    osc.start();
+    osc.stop(audio.currentTime + seconds);
+    osc.onended = () => audio.close();
+}
+function room() {
+    stage.innerHTML = '<button data-testid="end-call-alt-button">Выйти</button>' +
+        '<button data-testid="participants-button">Участники <b class="badge_x" id="count">1</b></button><section id="tiles"></section>';
+    const count = document.querySelector('#count');
+    const tiles = document.querySelector('#tiles');
+    function show(names) {
+        tiles.replaceChildren();
+        for (const [name, speaks] of names) {
+            const tile = document.createElement('div');
+            tile.className = 'root_x' + (speaks ? ' rootStroke_x' : '');
+            tile.innerHTML = '<div class="avatarWithNameBlock_x"></div><span class="TextName_x" hidden></span>';
+            tile.lastChild.title = name;
+            tile.lastChild.textContent = name || '?';
+            tiles.appendChild(tile);
+        }
+    }
+    show([['Бот', false]]);
+    if (scenario.startsWith('reconnect-')) {
+        const next = scenario === 'reconnect-after';
+        count.textContent = '2';
+        show([[next ? 'Стенд Второй' : 'Стенд Первый', true]]);
+        tone(next ? 911 : 701, 0.8);
+        stage.querySelector('[data-testid="end-call-alt-button"]').onclick = () => { stage.innerHTML = ''; };
+        if (next) later(1150, () => stage.innerHTML = '<h1>Встреча завершена</h1>');
+        return;
+    }
+    if (scenario === 'participant-timeout' || scenario === 'hold') return;
+    if (scenario === 'ended') {
+        later(420, () => stage.innerHTML = '<h1>Организатор завершил встречу для всех</h1>');
+        return;
+    }
+    if (scenario === 'participant-unknown-after-positive') {
+        count.textContent = '2';
+        show([['Ира', false]]);
+        later(800, () => { count.hidden = true; show([['Бот', false]]); });
+        return;
+    }
+    later(350, () => { count.textContent='3'; show([['Ира', true], ['Пётр', false]]); });
+    later(680, () => show([['Ира', true], ['Пётр', true]]));
+    later(1000, () => show([['Пётр', true]]));
+    later(1320, () => { count.textContent=''; show([['', true]]); });
+    later(1700, () => { count.textContent='1'; show([['Бот', false]]); });
+    later(1960, () => { count.textContent='2'; show([['Ира (с телефона)', true]]); });
+    later(2350, () => { count.textContent='1'; show([['Бот', false]]); });
+}
+</script></html>

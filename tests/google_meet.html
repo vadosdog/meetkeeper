@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Google Meet — стенд</title>
+<style>
+  #caption-panel [role="menu"] { display: none; }
+  #caption-panel[data-open] [role="menu"] { display: block; }
+</style>
+<div id="pre"></div>
+<div id="lobby" hidden></div>
+<div id="room" hidden>
+  <div role="grid" id="grid">
+    <div data-participant-id="self" data-self-name="MeetKeeper"><span class="notranslate">MeetKeeper</span></div>
+    <div data-participant-id="ira"><span class="notranslate">Ира</span><i class="gjg47c">•</i></div>
+    <div data-participant-id="petr"><span class="zWGUib">Пётр</span><i class="gjg47c">•</i></div>
+  </div>
+  <button id="leave"></button>
+  <button id="people" aria-label="Show everyone"><span id="count">3</span></button>
+</div>
+<div jsname="tgaKEf" id="cc" hidden style="min-height: 1em"></div>
+<div id="dialog" role="dialog" hidden><h2>Your call audio and video will be shared with a notetaker</h2>
+  <button onclick="forbidden()">Join now</button></div>
+<h1 id="final"></h1>
+<div id="alternate-cc" hidden></div>
+<span id="roster-label" hidden>Участники</span>
+<div id="unrelated-label" hidden>Действия организатора</div>
+<template id="hover-controls">
+  <div id="caption-panel">
+    <button id="caption-split">Captions and translation</button>
+    <div role="menu">
+      <button role="menuitem" id="caption-option">Turn on captions</button>
+      <button role="menuitem">Translated captions</button>
+    </div>
+  </div>
+  <span id="caption-tip" role="tooltip" hidden>Включить субтитры (C)</span>
+</template>
+<script>
+const scenario = 'SCENARIO';
+const ru = scenario.startsWith('ru-');
+if (ru) document.documentElement.lang = 'ru';
+if (scenario === 'ru-direct') {
+  document.body.insertAdjacentHTML('afterbegin',
+    '<header><a href="/" aria-label="Вернуться на главный экран">Meet</a></header>');
+}
+const byId = id => document.getElementById(id);
+const pre = byId('pre'), lobby = byId('lobby'), room = byId('room'), grid = byId('grid');
+const leave = byId('leave'), count = byId('count'), cc = byId('cc'), done = byId('final');
+const dialog = byId('dialog');
+if (scenario === 'ru-direct') {
+  pre.insertAdjacentHTML('afterbegin', '<h1>Готовы присоединиться?</h1>');
+  grid.removeAttribute('role');
+  for (const tile of grid.children) tile.setAttribute('jsname', 'E2KThb');
+}
+const wait = (ms, fn) => setTimeout(fn, ms);
+const refused = ru ? 'Ваш запрос на подключение отклонён' : 'Your request to join was denied';
+const ended = ru ? 'Видеовстреча завершена' : 'Meeting ended';
+const activity = (id, css) => grid.querySelector('[data-participant-id="' + id + '"] i').className = css;
+const match = type => type === 'mic'
+  ? (ru ? ['Выключить микрофон', 'Включить микрофон'] : ['Turn off microphone', 'Turn on microphone'])
+  : (ru ? ['Выключить камеру', 'Включить камеру'] : ['Turn off camera', 'Turn on camera']);
+leave.textContent = ru ? 'Покинуть встречу' : 'Leave call';
+leave.onclick = () => { room.hidden = true; };
+if (ru) byId('people').setAttribute('aria-label', 'Показать всех');
+function forbidden() {
+  done.textContent = 'FORBIDDEN_CLICK';
+  dialog.hidden = true;
+  pre.hidden = true;
+  admit();
+}
+function caption(name) {
+  cc.innerHTML = '<div jsname="YSxPC"><span jsname="r4nke"></span><span jsname="bVV8Bd" class="text">PRIVATE_CC_TOKEN</span></div>';
+  if (name) cc.querySelector('[jsname="r4nke"]').textContent = name;
+}
+function transcriptScenario() {
+  tone(701, 1.2);
+  const first = () => cc.querySelector('[jsname="YSxPC"]');
+  const text = value => first().querySelector('.text').textContent = value;
+  const unrelated = byId('alternate-cc');
+  unrelated.setAttribute('aria-live', 'polite');
+  unrelated.textContent = 'UNRELATED_LIVE_TOKEN';
+  unrelated.hidden = false;
+  cc.hidden = false;
+  caption(null);
+  wait(450, () => {
+    first().querySelector('[jsname="r4nke"]').textContent = 'Ира [К]';
+    text('Первая\n  правка *API* <тест>');
+  });
+  wait(900, () => cc.append(first().cloneNode(true)));
+  wait(1350, () => {
+    first().remove();
+    first().querySelector('[jsname="r4nke"]').textContent = 'Пётр';
+    text('начало фразы и важные слова');
+  });
+  wait(1800, () => text('важные слова остаются здесь'));
+  wait(2250, () => text('важные слова уточнили здесь'));
+  wait(2700, () => {
+    const saved = first();
+    caption('Ира');
+    text('Последняя реплика');
+    cc.prepend(saved);
+    finish();
+  });
+}
+function captionControls() {
+  const mode = scenario.slice('cc-'.length);
+  if (mode === 'reused') {
+    cc.hidden = false;
+    caption('Алиса');
+    const label = cc.querySelector('[jsname="r4nke"]'), text = cc.querySelector('.text');
+    text.textContent = 'Проверка новых данных';
+    wait(450, () => {
+      label.textContent = '';
+      text.textContent = 'Выкатываем новые релизы';
+    });
+    wait(900, () => label.textContent = 'Борис');
+    wait(1300, finish);
+    return;
+  }
+  if (mode.startsWith('hover-')) {
+    hoverControls(mode);
+    return;
+  }
+  if (mode.startsWith('shortcut-')) {
+    shortcutControls(mode);
+    return;
+  }
+  const toggle = document.createElement('button');
+  const setAction = (action, pressed) => {
+    if (mode === 'labelledby') {
+      if (!byId('caption-action')) {
+        room.insertAdjacentHTML('beforeend', '<span id="caption-action" hidden></span>');
+      }
+      byId('caption-action').textContent = pressed === 'true' ? 'Отключить субтитры' : 'Включить субтитры (C)';
+      toggle.setAttribute('aria-labelledby', 'caption-action');
+    } else {
+      toggle.setAttribute('data-tooltip', action + ' (c)');
+    }
+    toggle.setAttribute('aria-pressed', pressed);
+  };
+  toggle.textContent = 'CC';
+  setAction('Turn on captions', mode === 'pressed' ? 'true' : 'false');
+  if (mode === 'enabled') setAction('Turn off captions', 'true');
+  const unexpected = () => console.log('unexpected-cc-click');
+  const addControl = (label, parent, click = unexpected) => {
+    const button = document.createElement('button');
+    button.textContent = label;
+    button.onclick = click;
+    parent.append(button);
+    return button;
+  };
+  addControl('Turn on captions', room).hidden = true;
+  addControl('Captions and translation', room);
+  if (mode === 'conflict') addControl('Turn off captions', room);
+  if (mode === 'ambiguous') addControl('Turn on captions', room);
+  if (mode === 'language') {
+    addControl('Caption language: English', room);
+    cc.hidden = false;
+    caption('English captions');
+  }
+  const showSettings = () => {
+    const settings = document.createElement('div');
+    settings.setAttribute('role', 'dialog');
+    settings.setAttribute('aria-labelledby', 'caption-settings-title');
+    const title = document.createElement('h2');
+    title.id = 'caption-settings-title';
+    title.textContent = mode === 'unrelated-dialog' ? 'Other settings' : 'Caption settings';
+    settings.append(title);
+    document.body.append(settings);
+    addControl('Caption language: Russian', settings);
+    addControl('Translated captions', settings).setAttribute('role', 'radio');
+    const live = addControl('Live captions', settings, () => {
+      live.setAttribute('aria-checked', 'true');
+      console.log('live-cc-selected');
+    });
+    live.setAttribute('role', 'radio');
+    live.setAttribute('aria-checked', 'false');
+    const hiddenLive = addControl('Live captions', settings);
+    hiddenLive.setAttribute('role', 'radio');
+    hiddenLive.hidden = true;
+    if (mode === 'bad-dialog') addControl('Live captions', settings).setAttribute('role', 'radio');
+    addControl('Close', settings, () => {
+      if (live.getAttribute('aria-checked') !== 'true') unexpected();
+      settings.remove();
+      console.log('cc-settings-closed');
+      wait(460, finish);
+    });
+  };
+  toggle.onclick = () => {
+    console.log('cc-toggle-click');
+    if (!lobby.hidden || toggle.getAttribute('aria-pressed') === 'true') unexpected();
+    setAction('Turn off captions', 'true');
+    if (mode === 'history') transcriptScenario();
+    if (['settings', 'bad-dialog', 'unrelated-dialog'].includes(mode)) showSettings();
+  };
+  if (mode === 'history') {
+    // Кнопка становится доступна после подтверждения допуска.
+    wait(260, () => room.append(toggle));
+  } else {
+    room.append(toggle);
+    wait(mode === 'settings' ? 2800 : 1600, finish);
+  }
+}
+function shortcutControls(mode) {
+  room.insertAdjacentHTML('beforeend', '<span id="cc-panel-name" hidden>Субтитры и перевод</span>' +
+    '<button id="cc-panel-button" aria-labelledby="cc-panel-name">CC</button>');
+  const panel = byId('cc-panel-button');
+  panel.setAttribute('aria-pressed', String(mode === 'shortcut-enabled'));
+  panel.onclick = () => console.log('unexpected-cc-click');
+  if (mode === 'shortcut-enabled') wait(2000, finish);
+  const failsafe = wait(8000, finish);
+  document.addEventListener('keydown', event => {
+    if (event.key !== 'c') return;
+    console.log(lobby.hidden ? 'cc-shortcut' : 'unexpected-early-shortcut');
+    panel.setAttribute('aria-pressed', 'true');
+    if (mode === 'shortcut-enabled') return;
+    clearTimeout(failsafe);
+    wait(650, showModernCaptions);
+    wait(2500, finish);
+  });
+  function showModernCaptions() {
+    room.insertAdjacentHTML('beforeend', '<span id="cc-region-name" hidden>Автоматические субтитры</span>' +
+      '<div id="modern-cc" role="region" aria-labelledby="cc-region-name"></div>' +
+      '<div role="region" aria-label="Captions settings"><div class="nMcdL">' +
+      '<span class="NWpY1d">Шум</span><div class="ygicle">Не реплика</div></div></div>');
+    const region = byId('modern-cc');
+    region.innerHTML = '<div class="nMcdL"><span class="NWpY1d">Ира</span>' +
+      '<div class="ygicle" role="alert">Meeting ended</div></div>';
+    wait(650, () => {
+      region.append(cc);
+      cc.hidden = false;
+      cc.innerHTML = '<div class="nMcdL" jsname="YSxPC"><span class="NWpY1d" jsname="r4nke">Ира</span>' +
+        '<div class="ygicle" jsname="bVV8Bd">Meeting ended</div></div>';
+      region.insertAdjacentHTML('beforeend', '<div class="nMcdL"><span class="NWpY1d">Пётр</span>' +
+        '<div class="ygicle">После API</div></div>');
+    });
+  }
+}
+function hoverControls(mode) {
+  room.append(byId('hover-controls').content.cloneNode(true));
+  const split = byId('caption-split'), option = byId('caption-option');
+  const expectsClick = mode === 'hover-name' || mode === 'hover-linked';
+  const endTimer = wait(expectsClick ? 8000 : 1800, finish);
+  split.onclick = () => console.log('unexpected-cc-click');
+  split.onmouseenter = () => {
+    split.parentElement.setAttribute('data-open', '');
+    console.log('cc-panel-hover');
+  };
+  option.nextElementSibling.onclick = split.onclick;
+  if (mode !== 'hover-name') {
+    split.textContent = 'CC';
+    split.setAttribute('data-tooltip', 'Субтитры и перевод');
+    option.textContent = 'CC';
+    option.setAttribute('role', 'menuitemcheckbox');
+    option.setAttribute('aria-checked', String(mode === 'hover-checked'));
+    if (mode === 'hover-split') split.title = 'Turn on captions';
+    if (mode === 'hover-linked' || mode === 'hover-checked') {
+      option.setAttribute('aria-describedby', 'caption-tip');
+    }
+  }
+  option.onclick = () => {
+    console.log('cc-toggle-click');
+    if (!lobby.hidden || option.getAttribute('aria-checked') === 'true') split.onclick();
+    option.textContent = 'Turn off captions';
+    option.removeAttribute('aria-describedby');
+    if (option.hasAttribute('aria-checked')) option.setAttribute('aria-checked', 'true');
+    if (expectsClick) {
+      clearTimeout(endTimer);
+      wait(1500, finish);
+    }
+  };
+}
+function tone(hz, seconds) {
+  const audio = new AudioContext();
+  const oscillator = audio.createOscillator(), volume = audio.createGain();
+  oscillator.frequency.value = hz;
+  volume.gain.value = 0.25;
+  oscillator.connect(volume).connect(audio.destination);
+  oscillator.start();
+  oscillator.stop(audio.currentTime + seconds);
+}
+function finish() {
+  room.hidden = true;
+  done.textContent = ended;
+}
+function rosterButton(labelId = 'roster-label') {
+  const button = document.createElement('div');
+  button.setAttribute('role', 'button');
+  button.setAttribute('jsname', 'ocqpFe');
+  button.setAttribute('aria-labelledby', labelId);
+  return button;
+}
+
+function rosterBadge(text) {
+  const badge = document.createElement('div');
+  badge.className = 'fs3avc';
+  badge.textContent = text;
+  return badge;
+}
+
+function exerciseBadges() {
+  const people = byId('people');
+  const button = rosterButton();
+  const unrelated = rosterButton('unrelated-label');
+  const unrelatedBadge = rosterBadge('Управление');
+  unrelated.append(unrelatedBadge);
+  button.innerHTML = '<div>42</div>';
+  people.after(button, unrelated);
+  people.hidden = true;
+  const badge = rosterBadge('2');
+  const legacyRows = document.createElement('span');
+  legacyRows.innerHTML = '<span role="listitem"><span>1</span></span><span role="dialog"><span>1</span></span>';
+  const ignored = document.createElement('div');
+  const duplicate = rosterButton();
+  const duplicateBadge = rosterBadge('2');
+  duplicate.append(duplicateBadge);
+  room.append(ignored);
+  const steps = [
+    () => button.append(badge),
+    () => {badge.remove(); people.hidden = false;},
+    () => {count.hidden = true; people.append(legacyRows);},
+    () => {
+      legacyRows.remove();
+      count.hidden = false;
+      badge.textContent = '3';
+      button.append(badge);
+      count.textContent = '2';
+    },
+    () => {count.textContent = '3'; unrelatedBadge.textContent = '7';},
+    () => {people.hidden = true; button.style.opacity = '0';},
+    () => button.style.opacity = '',
+    () => badge.style.visibility = 'hidden',
+    () => {badge.style.visibility = ''; people.hidden = false; count.textContent = '2'; badge.textContent = '2';},
+    () => badge.textContent = '2 participants',
+    () => badge.textContent = '2',
+    () => badge.textContent = '0',
+    () => badge.textContent = '2',
+    () => badge.textContent = '9007199254740992',
+    () => {ignored.setAttribute('role', 'listitem'); ignored.append(button);},
+    () => {
+      room.append(button);
+      ignored.setAttribute('role', 'dialog');
+      ignored.append(badge);
+      button.append(ignored);
+      count.textContent = '3';
+    },
+    () => room.append(duplicate),
+    () => duplicateBadge.textContent = '3',
+    finish,
+  ];
+  steps.forEach((step, index) => wait(1050 + index * 550, step));
+}
+function admit() {
+  lobby.hidden = true;
+  room.hidden = false;
+  if (scenario.startsWith('reconnect-')) {
+    const next = scenario === 'reconnect-after';
+    tone(next ? 911 : 701, 0.8);
+    wait(150, () => {
+      cc.hidden = false;
+      caption(next ? 'Стенд Второй' : null);
+      cc.querySelector('.text').textContent = 'PRIVATE_CC_TOKEN проверка текста';
+    });
+    if (next) wait(1150, finish);
+    else wait(380, () => cc.querySelector('[jsname="r4nke"]').textContent = 'Стенд Первый');
+  }
+  if (scenario.startsWith('cc-')) captionControls();
+  if (scenario === 'participant-timeout' || scenario === 'participant-unknown') {
+    grid.querySelectorAll('[data-participant-id]:not([data-participant-id="self"])').forEach(el => el.remove());
+    count.textContent = '1';
+  }
+  if (scenario === 'participant-unknown') count.parentElement.style.opacity = '0';
+  if (scenario === 'ru-roster-badge') exerciseBadges();
+  if (scenario === 'ru-roster') {
+    byId('people').hidden = true;
+    const button = rosterButton(), badge = rosterBadge('2');
+    button.append(badge);
+    wait(1050, () => room.append(button));
+    wait(1650, () => {badge.textContent = '1'; grid.style.display = 'none';});
+    wait(2250, () => {grid.style.display = ''; badge.style.visibility = 'hidden';});
+    wait(2850, () => badge.style.visibility = '');
+    wait(3450, () => badge.textContent = '2');
+    wait(4050, () => badge.textContent = '1');
+    wait(4650, () => badge.style.display = 'none');
+    wait(5250, () => badge.style.display = '');
+    wait(5850, () => badge.textContent = '2');
+    wait(6450, () => badge.textContent = '1');
+  }
+  if (['direct', 'ru-direct', 'audio', 'late-device'].includes(scenario)) {
+    // Запуск тона синхронно с появлением подтверждаемой комнаты.
+    if (scenario === 'audio') tone(701, 0.8);
+    wait(scenario === 'audio' ? 2000 : 550, finish);
+  }
+  if (scenario === 'signals') {
+    tone(701, 0.8);
+    wait(350, () => activity('ira', 'Oaajhc'));
+    wait(650, () => {cc.hidden = false; caption('Ира');});
+    wait(950, () => {activity('petr', 'HX2H7'); grid.querySelector('.zWGUib').textContent = 'Ира';});
+    wait(1250, () => {
+      cc.querySelector('.text').textContent = 'Meeting ended';
+      byId('alternate-cc').textContent = 'Meeting ended';
+      byId('alternate-cc').hidden = false;
+      leave.hidden = true;
+      grid.append(grid.children[1]);
+    });
+    wait(1520, () => {
+      byId('alternate-cc').hidden = true;
+      leave.hidden = false;
+    });
+    wait(1550, () => caption('Ира'));
+    wait(1850, () => {
+      activity('ira', 'gjg47c');
+      grid.querySelector('.zWGUib').style.visibility = 'hidden';
+      caption(null);
+    });
+    wait(1990, () => cc.querySelector('[jsname="r4nke"]').textContent = 'Пётр');
+    wait(2250, () => {grid.querySelector('[data-participant-id="petr"] i').style.opacity = '0'; cc.innerHTML = '';});
+    wait(2450, () => {
+      const current = grid.querySelector('[data-participant-id="petr"]');
+      current.remove();
+      grid.insertAdjacentHTML('beforeend', '<div data-participant-id="phone"><span class="zWGUib">Пётр (телефон)</span><i class="wEsLMd">•</i></div>');
+      cc.hidden = true;
+    });
+    wait(2750, () => activity('phone', 'gjg47c'));
+    wait(3150, finish);
+  }
+}
+function begin() {
+  if ([...pre.querySelectorAll('button[data-device]')].some(b => b.getAttribute('aria-label') !== match(b.dataset.device)[1])) {
+    forbidden();
+    return;
+  }
+  pre.hidden = true;
+  if (scenario.startsWith('reconnect-')) {
+    lobby.hidden = false;
+    lobby.textContent = 'Asking to be let in…';
+    tone(1301, 0.4);
+    if (scenario === 'reconnect-denied') wait(140, () => done.textContent = refused);
+    else if (scenario !== 'reconnect-timeout') wait(550, admit);
+    return;
+  }
+  if (scenario === 'ru-lobby' || scenario === 'signals' || scenario === 'cc-history' || scenario === 'cc-shortcut-off' ||
+      scenario === 'denied' || scenario === 'expired' ||
+      scenario === 'stale-lobby') {
+    lobby.hidden = false;
+    lobby.textContent = ru ? 'Вы в комнате ожидания' : 'Asking to be let in…';
+    if (scenario === 'cc-history') {
+      const notice = document.createElement('span');
+      notice.textContent = lobby.textContent;
+      lobby.replaceChildren(notice);
+      lobby.insertAdjacentHTML('beforeend',
+        '<button onclick="console.log(\'unexpected-cc-click\')">Turn on captions</button>');
+    }
+    if (scenario === 'stale-lobby') {
+      room.hidden = false;
+      return;
+    }
+    wait(600, () => {
+      if (scenario === 'denied') done.textContent = refused;
+      else if (scenario === 'expired') done.textContent = 'No one responded to your request to join the call';
+      else {
+        admit();
+        if (scenario === 'ru-lobby') wait(550, finish);
+      }
+    });
+  } else if (['toolbar', 'hidden-tile', 'hidden-count', 'transparent-tile', 'stale-preview', 'offscreen-grid', 'clipped-grid', 'consent-after'].includes(scenario)) {
+    room.hidden = false;
+    if (scenario === 'consent-after') dialog.hidden = false;
+    else if (scenario === 'toolbar') {grid.remove(); count.parentElement.remove();}
+    else if (scenario === 'hidden-tile') grid.style.visibility = 'hidden';
+    else if (scenario === 'hidden-count') {grid.remove(); count.parentElement.style.opacity = '0';}
+    else if (scenario === 'transparent-tile') grid.style.opacity = '0';
+    else if (scenario === 'stale-preview') done.textContent = 'Ready to join?';
+    else if (scenario === 'offscreen-grid' || scenario === 'clipped-grid') {
+      if (scenario === 'offscreen-grid') {
+        grid.style.cssText = 'position: absolute; left: -3000px; width: 300px';
+      } else {
+        const frame = document.createElement('div');
+        frame.style.cssText = 'height: 20px; overflow: hidden';
+        grid.before(frame);
+        frame.append(grid);
+        grid.style.marginTop = '100px';
+      }
+      wait(380, () => {
+        lobby.hidden = false;
+        lobby.textContent = "You're in the waiting room";
+      });
+    }
+  } else {
+    admit();
+  }
+}
+for (const type of ['mic', 'camera']) {
+  const button = document.createElement('button');
+  button.textContent = type;
+  button.dataset.device = type;
+  button.setAttribute('aria-label', match(type)[0]);
+  button.onclick = () => {
+    if (button.getAttribute('aria-label') === match(type)[1]) {
+      forbidden();
+      return;
+    }
+    button.setAttribute('aria-label', match(type)[1]);
+  };
+  if (scenario === 'late-device' && type === 'mic') wait(380, () => pre.append(button));
+  else pre.append(button);
+  if (scenario === 'unknown-device' && type === 'mic') button.style.opacity = '0';
+}
+const join = document.createElement('button');
+join.textContent = ru ? (scenario === 'ru-lobby' ? 'Попросить присоединиться' : 'Присоединиться')
+  : (['signals', 'stale-lobby', 'denied', 'expired'].includes(scenario) ? 'Ask to join' : 'Join now');
+join.onclick = begin;
+pre.append(join);
+if (scenario === 'consent-before') {
+  room.hidden = false;
+  dialog.hidden = false;
+}
+if (scenario === 'ru-denied-before') {
+  pre.hidden = true;
+  done.textContent = 'Вам запрещено участвовать в этой видеовстрече.';
+  lobby.hidden = false;
+  lobby.innerHTML = '<button onclick="forbidden()">Вернуться на главный экран</button>';
+}
+if (scenario === 'auth') {
+  pre.hidden = true;
+  done.textContent = 'Sign in to join this meeting';
+}
+</script>
+</html>
