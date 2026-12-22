@@ -2,6 +2,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import tempfile
 import time
@@ -12,7 +13,7 @@ import wave
 
 from meetkeeper import __main__ as cli
 from meetkeeper import audio
-from meetkeeper.telemost import Presence
+from meetkeeper.telemost import Presence, room_snapshot
 
 
 class States(unittest.TestCase):
@@ -62,12 +63,12 @@ class States(unittest.TestCase):
                 self.assertEqual(p.observe(count, 10), reason)
 
     def test_links(self):
-        for url in ['https://telemost.yandex.ru.evil/j/123', 'http://telemost.yandex.ru/j/123',
-                    'https://someone@telemost.yandex.ru/j/123']:
+        for url in ['https://telemost.yandex.ru.evil/j/990', 'http://telemost.yandex.ru/j/990',
+                    'https://fixture@telemost.yandex.ru/j/990']:
             with self.assertRaises(argparse.ArgumentTypeError):
                 cli.link(url)
-        for url in ('https://telemost.yandex.ru/j/123?source=mail',
-                    'https://telemost.360.yandex.ru/private-join/321'):
+        for url in ('https://telemost.yandex.ru/j/990?source=mail',
+                    'https://telemost.360.yandex.ru/private-join/991'):
             self.assertEqual(cli.link(url), url)
 
     def test_damaged_wav_reports_stop(self):
@@ -88,6 +89,43 @@ class States(unittest.TestCase):
                 pass
 
 
+class SpeakerTiles(unittest.TestCase):
+    def test_nested_selectors_same_name_distinct_tiles_and_ambiguous_owner(self):
+        from playwright.sync_api import sync_playwright
+
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        if chrome is None:
+            self.skipTest("Требуется Chrome")
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            new_tile = """
+                <div class="rootStroke_x">
+                    <div class="avatarWithNameBlock_x Participant_dominant_x">
+                        <span class="TextName_x" title="Ира" hidden></span>
+                    </div>
+                </div>
+            """
+            old_tile = """
+                <div class="Participant_dominant_x">
+                    <div class="Participant__inner_x">
+                        <span class="TextName_x" title="Ира" hidden></span>
+                    </div>
+                </div>
+            """
+            for markup, names in (
+                (new_tile, ["Ира"]),
+                (new_tile + old_tile, ["Ира", "Ира"]),
+                (f'<div class="rootStroke_x">{old_tile}</div>', [None, "Ира"]),
+                ('<div class="rootStroke_x"><div class="Participant_dominant_x">'
+                 '<span class="TextName_x" title="Ира" hidden></span></div></div>', ["Ира"]),
+            ):
+                with self.subTest(names=names):
+                    page.set_content(markup)
+                    self.assertEqual(room_snapshot(page), {"others": None, "speakers": names})
+            browser.close()
+
+
 @unittest.skipUnless(os.environ.get('MEETKEEPER_TEST_AUDIO') == '1' and os.environ.get('PULSE_SERVER'),
                      'Требуется отдельный звуковой сервер и MEETKEEPER_TEST_AUDIO=1')
 class BrowserAudio(unittest.TestCase):
@@ -96,8 +134,8 @@ class BrowserAudio(unittest.TestCase):
         html = Path(__file__).with_name('telemost.html').read_text().replace('SCENARIO', scenario)
         open_context = cli.open_context
         paths = []
-        public = '/j/123'
-        private = '/private-join/123'
+        public = '/j/990'
+        private = '/private-join/990'
         def serve(route):
             path = urlsplit(route.request.url).path
             if route.request.resource_type == 'document':
@@ -134,7 +172,7 @@ class BrowserAudio(unittest.TestCase):
             profile.mkdir(parents=True)
             (profile / '.meetkeeper-ready').touch()
             output = Path(temp, 'out')
-            result = cli.main(['https://telemost.yandex.ru/j/123', '--output', str(output),
+            result = cli.main(['https://telemost.yandex.ru/j/990', '--output', str(output),
                                '--admission-timeout', '1.8', '--participant-timeout', '2',
                                '--leave-grace', leave_grace])
             self.assertEqual(paths, [public, private] if fallback else [public])

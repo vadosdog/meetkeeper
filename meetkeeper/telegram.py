@@ -25,7 +25,7 @@ from aiogram.types import InputFile
 
 from . import __main__ as telemost_cli, google_meet
 from .telegram_jobs import (
-    Executor, Job, ProducerStuck, PRODUCING, State, diagnostic,
+    Executor, Job, MEET_ASR, ProducerStuck, PRODUCING, State, TRANSCRIPT, diagnostic,
     has_audio, lock, open_transcript, private_dir, sync_dir,
 )
 
@@ -192,6 +192,17 @@ class Active:
     partial: bool = False
     forced: bool = False
     reason: str = ""
+    connection_lost: bool = False
+    captions_save_failed: bool = False
+    captions_only_failure: bool = False
+    recording_failed: bool = False
+
+    def audio_partial(self, result):
+        if self.forced or self.connection_lost or self.recording_failed or not self.reason:
+            return True
+        if self.reason in {"reconnect_exhausted", "admission_denied"}:
+            return True
+        return (result != 0 or self.reason == "error") and not self.captions_only_failure
 
 
 class Listener:
@@ -289,7 +300,8 @@ class Listener:
             self.notify(self.status())
             return
         path = self.directory / f"{self.binding[:16]}-{number}"
-        job = Job(path, State(self.binding, room[0]))
+        artifact = MEET_ASR if room[0] == "meet" else TRANSCRIPT
+        job = Job(path, State(self.binding, room[0], artifact=artifact))
         try:
             path.mkdir(mode=0o700)
             sync_dir(self.directory)
@@ -310,6 +322,15 @@ class Listener:
         if not isinstance(kind, str):
             return
         active.entered |= kind == "entered"
+        if kind == "connection_lost" and active.entered:
+            active.connection_lost = True
+        if kind == "transcript_error" and row.get("code") == "captions_save_failed":
+            active.captions_save_failed = True
+        if kind == "run_failed":
+            captions_only = (active.captions_save_failed and row.get("phase") == "save"
+                             and row.get("code") == "save_failed")
+            active.captions_only_failure |= captions_only
+            active.recording_failed |= not captions_only
         if kind == "transcript":
             active.partial |= row.get("partial") is True
         if kind == "stopped":
@@ -363,10 +384,16 @@ class Listener:
         elif result is None and not active.stop.is_set():
             diagnostic("inhibitor_failed")
             self.notify("Не удалось подготовить запись.")
-        elif active.reason in REASONS:
+        elif active.reason in REASONS and not (
+            job.state.artifact == MEET_ASR and active.reason == "error"
+            and not active.audio_partial(result)
+        ):
             self.notify(REASONS[active.reason])
         elif active.stop.is_set() and not active.entered:
             self.notify("Запись остановлена до входа.")
+        if job.state.artifact == MEET_ASR:
+            await self.produce_meet_asr(active, fd, result)
+            return
         if active.entered and job.state.platform == "telemost":
             folder = job.folder()
             if has_audio(folder):
@@ -386,6 +413,28 @@ class Listener:
             if active.entered or (not active.reason and not active.stop.is_set() and result is not None):
                 self.notify("Готового Markdown нет. Материалы встречи сохранены локально.")
 
+    async def produce_meet_asr(self, active, fd, result):
+        job = active.job
+        folder = job.folder() if active.entered else None
+        if not has_audio(folder, complete=True):
+            self.commit(job, phase="interrupted")
+            if active.entered:
+                self.notify("Нет пригодной аудиозаписи. Материалы встречи сохранены локально.")
+            return
+        if not self.commit(job, phase="asr", partial=active.audio_partial(result)):
+            return
+        active.phase = "asr"
+        self.notify(POSITIONS["asr"])
+        try:
+            code = await self.executor.asr(folder, fd, meet_output=folder / job.state.artifact)
+            if code == 0 and self.pending(job, partial=job.state.partial):
+                self.notify("Markdown сохранён. Отправляю документ.")
+                return
+        except OSError:
+            diagnostic("asr_artifact_failed")
+        self.commit(job, phase="interrupted")
+        self.notify("Не удалось распознать запись. Материалы встречи сохранены локально.")
+
     def load(self):
         for path in sorted(self.directory.iterdir()):
             if not re.fullmatch(f"{self.binding[:16]}-[0-9]+", path.name):
@@ -404,7 +453,9 @@ class Listener:
         for path, job in tuple(self.recovering.items()):
             try:
                 with job.producer():
-                    if not self.pending(job, partial=True):
+                    partial = (job.state.partial if job.state.artifact == MEET_ASR
+                               and job.state.phase == "asr" else True)
+                    if not self.pending(job, partial=partial):
                         self.commit(job, phase="interrupted")
             except BlockingIOError:
                 continue

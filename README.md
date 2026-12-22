@@ -1,102 +1,184 @@
-# MeetKeeper · запись встреч
+# MeetKeeper
 
-MeetKeeper сохраняет звук созвона и журнал говорящих на Ubuntu. Запись проверена на живом Телемосте и на локальной фикстуре Google Meet. Для запуска нужны графическая сессия, Google Chrome, Python 3.12 и работающий пользовательский PipeWire-Pulse.
+MeetKeeper входит в Google Meet и Яндекс Телемост как отдельный участник, записывает звук, локально распознаёт речь и может отправить Markdown в личный чат Telegram. Перед записью согласуйте её с участниками. Для пробного запуска используйте свои тестовые встречи.
 
-## Подготовка
+## Подготовка Ubuntu
 
-В каталоге проекта выполните следующие команды.
+Нужны Ubuntu 24.04 на x86‑64, Python 3.12 и открытая пользовательская графическая сессия. Установите Google Chrome из официального пакета `.deb`. Выполняйте следующие команды в Bash из корня распакованного архива. Установка пакетов и получение весов требуют сети. Бот запускается от обычного пользователя.
+
+[Установка Google Chrome](https://support.google.com/chrome/answer/95346)
 
 ```bash
-sudo apt install python3-venv ffmpeg pulseaudio-utils
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
+sudo apt update
+sudo apt install python3.12-venv ffmpeg pulseaudio-utils pipewire-pulse wireplumber git curl
+systemctl --user status pipewire-pulse wireplumber --no-pager
 google-chrome --version
+ffmpeg -version
 pactl info
 pactl get-default-sink
-python -m meetkeeper --setup
+
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
 
-В открывшемся Chrome войдите в отдельный рабочий аккаунт бота и проверьте его имя, например «MeetKeeper · транскрипция». Вернитесь в терминал и нажмите Enter. Эта команда сохраняет сессию в `~/.local/share/meetkeeper/chrome` (либо в `$XDG_DATA_HOME/meetkeeper/chrome`). При истечении авторизации повторите команду. Одновременно этот профиль может использовать один запуск.
+В выводе `pactl info` должен быть PulseAudio поверх PipeWire. Команда `pactl get-default-sink` должна вернуть имя выхода. При необходимости после установки перезайдите в графический сеанс.
 
-## Созвон
+## Профили Chrome и первая запись
+
+```bash
+.venv/bin/python -m meetkeeper --setup
+.venv/bin/python -m meetkeeper.google_meet --setup
+```
+
+В каждом открывшемся Chrome войдите под собственным аккаунтом для бота и проверьте отображаемое имя. Для Телемоста после входа нажмите Enter в терминале, и MeetKeeper закроет окно. Для Meet сначала закройте окно Chrome, затем нажмите Enter в терминале. Профили сохраняются в `chrome` и `chrome-google-meet` под `${XDG_DATA_HOME:-$HOME/.local/share}/meetkeeper`. Каждый профиль одновременно использует один процесс. При истечении входа повторите соответствующую подготовку. Для Meet выберите русский язык обычных субтитров в профиле бота, если сохранён другой язык. [Справка Google Meet](https://support.google.com/meet/answer/15077804?hl=ru)
+
+В командах ниже замените `НОМЕР_ВСТРЕЧИ` и `КОД_ВСТРЕЧИ` своими значениями или вставьте свою ссылку целиком. Запускайте одну команду за раз.
 
 ```bash
 systemd-inhibit --what=sleep --mode=block --who=MeetKeeper --why='Запись встречи' \
-  python -m meetkeeper 'https://telemost.yandex.ru/j/123456789'
+  .venv/bin/python -m meetkeeper --output "$HOME/MeetKeeper" \
+  'https://telemost.yandex.ru/j/НОМЕР_ВСТРЕЧИ'
+
+systemd-inhibit --what=sleep --mode=block --who=MeetKeeper --why='Запись встречи' \
+  .venv/bin/python -m meetkeeper.google_meet --output "$HOME/MeetKeeper" \
+  'https://meet.google.com/КОД_ВСТРЕЧИ'
 ```
 
-В новом терминале сначала выполните `source .venv/bin/activate` в каталоге проекта. Подставьте ссылку своего тестового звонка. Поддерживаются в том числе корпоративные ссылки `telemost.360.yandex.ru`. Бот открывает исходный маршрут. Если на публичном пути `/j/` за восемь секунд не появились элементы подготовки, он один раз пробует `/private-join/` с тем же номером. Если встреча закрытая, организатор впускает бота. На экране подготовки приложение проверяет кнопки включения камеры и микрофона после их выключения. Chrome получает виртуальные устройства ввода. Бот фиксирует вход, когда исчезает сообщение ожидания и одновременно видны кнопка выхода и признак комнаты — плитка или счётчик участников.
+Поддерживаются ссылки Телемоста с доменом `telemost.360.yandex.ru`. Бот проверяет выключение камеры и микрофона перед входом. Если нужно одобрение, организатор впускает бота. При `admission_needs_manual` в Meet проверьте диалог согласия и права аккаунта. При подтверждённом разрыве бот может открыть встречу снова. Останавливайте запись клавишами Ctrl+C или кнопкой выхода из встречи. Держите Ubuntu включённой и доступной площадкам во время записи.
 
-`systemd-inhibit` удерживает Ubuntu от автоматического сна, пока запущена команда встречи. После остановки бота система снова применяет обычные настройки сна. Проверить активную блокировку можно в другом терминале командой `systemd-inhibit --list`, в списке будет строка `MeetKeeper`. Для запуска без активации окружения замените `python` на `.venv/bin/python`.
+Команда выводит путь к отдельному каталогу записи. `events.jsonl` содержит события допуска, подключения и доступные отметки об именах. `audio.wav` содержит моно PCM 48 кГц, 16 бит, около 346 МБ/ч. При потере подтверждения аудиомаршрута сохраняется закрытый `audio-unverified.wav` для локального разбора. Он исключён из распознавания. Meet дополнительно сохраняет `captions.json` и `transcript.md` из субтитров. В субтитрах бывают пропуски. Таймкод отражает первое появление реплики на экране.
 
-По умолчанию ожидание допуска занимает до 300 секунд после запроса, ожидание первого коллеги — до 900 секунд после входа. После появления собеседника MeetKeeper завершает запись Телемоста через 30 секунд, если всё это время счётчик показывает ноль или состав неизвестен. Появление положительного числа участников сбрасывает таймер выхода. Эти интервалы задают параметры `--admission-timeout`, `--participant-timeout` и `--leave-grace` в секундах. Запись можно остановить сочетанием Ctrl+C.
+## Локальное распознавание GigaAM
 
-Терминал выводит путь к новому каталогу внутри `~/MeetKeeper`. Для другой папки укажите `--output ПАПКА`.
-
-| Файл | Содержимое |
-|---|---|
-| `audio.wav` | После входа — моно PCM, 48 кГц, 16 бит, около 346 МБ/ч. До 320 мс перед обнаружением входа сохраняются для первой фразы. |
-| `events.jsonl` | Одна запись JSON на строку. `elapsed_s` отсчитывается от запуска, `audio_s` — от оценённого начала WAV. До фактического входа `audio_s` равно `null`. |
-| Событие `speakers` | `names` — набор одновременно подсвеченных имён. Пустой массив означает отсутствие видимой подсветки на распознанных плитках, `[null]` — подсветку без распознанного имени, `null` — нечитаемую разметку. |
-| Событие `stopped` | `reason` содержит причину завершения. В этой строке `audio_s` равно окончательной длительности WAV по числу кадров. Штатные причины — `participants_left`, `meeting_ended`, `manual_stop`. Истечение ожидания — `admission_timeout`, `participants_timeout`, а `participants_unknown` означает, что по истечении срока состав комнаты установить не удалось. При сбое причина — `error`. |
-
-Для проверки на живом Телемосте запустите бота первым. Впустите двух коллег с известными именами. Один произносит фразу сразу после входа, второй даёт короткий ответ. Перебейте друг друга, затем попросите коллегу переподключиться и заговорить снова. Одновременно включите отдельный звук через обычный выход рабочего стола. После ухода коллег прослушайте WAV, сравните его начало, конец и голоса с `audio_s` в журнале. Первая фраза и короткий ответ должны быть слышны, посторонний звук должен отсутствовать, при поочерёдной речи ожидаются имена соответствующих собеседников. До этой проверки точность на живой площадке неизвестна.
-
-[План и критерии этапа](docs/step-1/plan.md)
-
-## Локальный транскрипт Телемоста
-
-Для готовой записи нужны `audio.wav` и `events.jsonl` в одном каталоге. GigaAM-v4 RNN-T работает на CPU в отдельном окружении. Для первоначальной установки нужны FFmpeg из раздела подготовки, Git и доступ к сети. В каталоге проекта выполните команды ниже.
+Создайте отдельное окружение с CPU PyTorch и GigaAM-v4 RNN-T на зафиксированной ревизии. Загружаются два токенизатора, веса распознавания и VAD. [Официальный репозиторий GigaAM](https://github.com/salute-developers/GigaAM) · [Установка CPU PyTorch](https://pytorch.org/get-started/previous-versions/)
 
 ```bash
-python3 -m venv .venv-asr
-.venv-asr/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.8.0 torchaudio==2.8.0
-.venv-asr/bin/python -m pip install 'gigaam @ git+https://github.com/salute-developers/GigaAM.git@323ca6982c2238f9a7dd728e769dce09e1bcb908'
-mkdir -p .venv-asr/models
-for file in v4_rnnt.ckpt v4_rnnt_raw_tokenizer.model v4_rnnt_e2e_tokenizer.model vad.ckpt; do
-  curl -fL "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/$file" \
-    -o ".venv-asr/models/$file.part" &&
+(
+  set -e
+  python3.12 -m venv .venv-asr
+  .venv-asr/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.8.0 torchaudio==2.8.0
+  .venv-asr/bin/python -m pip install \
+    'gigaam @ git+https://github.com/salute-developers/GigaAM.git@323ca6982c2238f9a7dd728e769dce09e1bcb908'
+  mkdir -p .venv-asr/models
+  for file in v4_rnnt.ckpt v4_rnnt_raw_tokenizer.model v4_rnnt_e2e_tokenizer.model vad.ckpt; do
+    curl -fL "https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/$file" \
+      -o ".venv-asr/models/$file.part"
     mv ".venv-asr/models/$file.part" ".venv-asr/models/$file"
-done
+  done
+  .venv-asr/bin/python -m pip check
+)
 ```
 
-После подготовки запустите команду с путём к своей записи. Распознавание использует локальные веса.
+Подставьте путь к каталогу, где лежат `audio.wav` и `events.jsonl`. После загрузки весов распознавание выполняется локально.
 
 ```bash
-.venv-asr/bin/python -m meetkeeper.transcribe ~/MeetKeeper/КАТАЛОГ_ЗАПИСИ --models .venv-asr/models
+.venv-asr/bin/python -m meetkeeper.transcribe \
+  "$HOME/MeetKeeper/КАТАЛОГ_ЗАПИСИ" --models "$PWD/.venv-asr/models"
 ```
 
-Для Телемоста результат сохраняется в `transcript.md`, имя берётся из подсветки участника. Для Meet результат GigaAM сохраняется в `transcript-gigaam.md`, а имя берётся из однозначного совпадения с подписанной репликой субтитров в `captions.json`. Для старой записи Meet без метаданных или событий субтитров укажите `--platform google_meet`. Если подтверждённой привязки нет, в результате будет «Неизвестный автор». Параметр `--output ПУТЬ.md` позволяет указать файл в другом существующем каталоге. Команда выводит длительность WAV, время обработки и статистику слов и реплик. [План резервной привязки](docs/step-6/plan.md)
+Для Телемоста итог называется `transcript.md`. Для Meet GigaAM сохраняет `transcript-gigaam.md` рядом с отдельным Markdown субтитров. Площадка определяется по метаданным записи. Для Meet при их отсутствии можно явно передать `--platform google_meet`. VAD может пропускать короткую или тихую речь.
 
-## Запись Google Meet
+## Голосовые группы Community‑1
 
-В активном окружении записи выполните команду подготовки. Откроется обычный Chrome с отдельным профилем `$XDG_DATA_HOME/meetkeeper/chrome-google-meet` (по умолчанию `~/.local/share/meetkeeper/chrome-google-meet`). Войдите в Google под аккаунтом бота, проверьте отображаемое имя, закройте окно этого Chrome и подтвердите вход клавишей Enter в терминале. При повторном запросе авторизации запустите подготовку снова.
+Войдите под своим аккаунтом Hugging Face и примите условия доступа к официальной модели. Создайте токен с правом чтения модели. Введите его по приглашению `hf auth login`. Установка ниже использует официальную ревизию весов и зафиксированный конфиг совместимой ревизии зеркала. Worker проверяет пять файлов по SHA‑256 до загрузки. [Модель Community‑1](https://huggingface.co/pyannote/speaker-diarization-community-1) · [Команды Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli)
 
 ```bash
-python -m meetkeeper.google_meet --setup
-systemd-inhibit --what=sleep --mode=block --who=MeetKeeper --why='Запись встречи' \
-  python -m meetkeeper.google_meet 'https://meet.google.com/abc-defg-hij'
+(
+  set -e
+  umask 077
+  root="${XDG_DATA_HOME:-$HOME/.local/share}/meetkeeper/community1"
+  python3.12 -m venv "$root/runtime"
+  "$root/runtime/bin/python" -m pip install --index-url https://download.pytorch.org/whl/cpu \
+    torch==2.8.0+cpu torchaudio==2.8.0+cpu torchcodec==0.7.0
+  "$root/runtime/bin/python" -m pip install 'pyannote.audio==4.0.0' 'huggingface-hub==0.36.0'
+  "$root/runtime/bin/python" -m pip check
+  export HF_HOME="$root/download-auth"
+  "$root/runtime/bin/hf" auth login
+  "$root/runtime/bin/hf" download pyannote/speaker-diarization-community-1 \
+    embedding/pytorch_model.bin segmentation/pytorch_model.bin \
+    plda/plda.npz plda/xvec_transform.npz \
+    --revision 3533c8cf8e369892e6b79ff1bf80f7b0286a54ee --local-dir "$root/models"
+  "$root/runtime/bin/hf" download pyannote-community/speaker-diarization-community-1 \
+    config.yaml --revision 8a527374977391da736e0daaef26855d949d9685 --local-dir "$root/models"
+  "$root/runtime/bin/hf" auth logout
+
+  .venv/bin/python - "$root/models" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+from meetkeeper.community1_worker import WEIGHTS
+
+models = Path(sys.argv[1])
+for name, expected in WEIGHTS.items():
+    with (models / name).open("rb") as stream:
+        actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    if actual != expected:
+        raise SystemExit(f"Контрольная сумма не совпала: {name}")
+print("Все пять файлов Community-1 проверены.")
+PY
+)
 ```
 
-Подставьте код своей тестовой встречи. Перед входом бот выключит камеру и микрофон и подтвердит их состояние. Если нужна заявка, организатор впускает бота. При появлении диалога согласия команда завершится с `admission_needs_manual`. Параметры `--output`, `--admission-timeout`, `--participant-timeout` и `--leave-grace` работают как в Телемосте. Запись можно остановить Ctrl+C.
-
-Из каталога проекта можно запускать команду напрямую через `.venv/bin/python`. Если `pactl` отсутствует в `PATH`, MeetKeeper проверяет, лежит ли он рядом с исполняемым файлом Python. Это работает для записи на обеих площадках.
-
-После входа MeetKeeper начинает WAV и сам включает обычные субтитры. При завершении в каталоге записи появляется `transcript.md` с текстом и именами из Meet. Таймкод соответствует первому появлению реплики в субтитрах. Фраза, сказанная до включения субтитров, может сохраниться только в WAV.
-
-После подтверждённого разрыва MeetKeeper пробует войти снова. Запись продолжает использовать тот же WAV, пауза размечается в `events.jsonl`. После закрытия вкладки крестиком бот может открыть её снова. Чтобы завершить запись, выйдите кнопкой встречи или нажмите Ctrl+C в терминале.
-
-Если Meet показывал субтитры на другом языке, один раз выберите **Русский** в настройках обычных субтитров в Chrome-профиле бота. Meet сохраняет язык для следующих встреч. [План записи и ручной проверки](docs/step-4/plan.md) · [Справка Google Meet](https://support.google.com/meet/answer/15077804?hl=ru)
+`runtime/bin/python` и `models/` должны лежать рядом. При другом корне укажите `--community1-dir КАТАЛОГ` в ручном вызове `meetkeeper.transcribe`. Telegram использует корень по умолчанию из XDG. С уверенной голосовой группой реплика получает подпись «Спикер N», а с подтверждённым именем может получить «Спикер N (Имя)». Остаются также прямые имена и подпись «Неизвестный автор». При недоступности Community‑1 сохраняются текст и доступные прямые имена с отметкой «Голосовые группы недоступны».
 
 ## Управление из Telegram
 
-В домашнем графическом сеансе с привычным VPN подготовьте профили обеих площадок и локальные веса Телемоста по инструкциям выше. Слушатель использует `TG_BOT_TOKEN` и `TG_CHAT_ID` из существующего `~/.config/tg-notify.env` или файла, указанного в `TG_NOTIFY_ENV`. Файл должен принадлежать пользователю и иметь закрытые права, например `0600`. Используйте один слушатель входящих обновлений для этого бота. Обычные уведомления `tg-notify` можно отправлять одновременно.
+Создайте отдельного бота командой `/newbot` у BotFather. Откройте личный чат своего бота, нажмите Start и отправьте ему сообщение. Для получения числового ID используйте скрипт ниже. Он запрашивает только ваш Bot API, печатает только ID выбранного чата и создаёт закрытый файл конфигурации с правами `0600`. Используйте новый файл вне распакованной папки. При запросе токена ввод скрыт. Если запущен другой получатель обновлений или настроен webhook, сначала освободите получение обновлений для этого бота. [Руководство Telegram по BotFather](https://core.telegram.org/bots/tutorial) · [Метод getUpdates](https://core.telegram.org/bots/api#getupdates)
 
 ```bash
-.venv/bin/python -m meetkeeper.telegram
+export TG_NOTIFY_ENV="$HOME/.config/meetkeeper-bot.env"
+.venv/bin/python - <<'PY'
+import getpass
+import json
+import os
+import re
+from pathlib import Path
+from urllib.request import urlopen
+
+path = Path(os.environ["TG_NOTIFY_ENV"])
+if path.exists() or path.is_symlink():
+    raise SystemExit("Выберите путь к новому файлу конфигурации.")
+token = getpass.getpass("Токен нового бота: ")
+if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", token):
+    raise SystemExit("Проверьте формат токена.")
+try:
+    with urlopen(f"https://api.telegram.org/bot{token}/getUpdates", timeout=15) as response:
+        payload = json.load(response)
+except Exception:
+    raise SystemExit("Bot API недоступен. Проверьте токен, сеть и получение обновлений.") from None
+chat_ids = {
+    message["chat"]["id"]
+    for update in payload.get("result", [])
+    if (message := update.get("message")) and message["chat"]["type"] == "private"
+}
+if len(chat_ids) != 1:
+    raise SystemExit("Ожидается ровно один личный чат. Отправьте сообщение новому боту.")
+chat_id = chat_ids.pop()
+path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as config:
+    config.write(f"TG_BOT_TOKEN={token}\nTG_CHAT_ID={chat_id}\n")
+print(f"Числовой ID личного чата: {chat_id}")
+PY
 ```
 
-Дождитесь `meetkeeper.telegram ready` и отправьте новое `/status` в личном чате бота. Пришлите или перешлите сообщение с одной ссылкой. Бот показывает ход допуска и записи. `/stop` завершает запись, `/status` показывает текущее состояние, `/retry` возвращает неотправленные документы в очередь доставки. Одновременно обрабатывается одна встреча. На время записи слушатель блокирует сон Ubuntu. Остановить слушатель можно через Ctrl+C.
+После подготовки профилей Chrome и GigaAM запустите слушатель из своего графического сеанса.
 
-Транскрипт остаётся в приватном дереве `~/MeetKeeper/telegram`. В чат отправляется документ `transcript.md`. Повтор доставки использует локальный Markdown. Если Telegram принял документ, но ответ потерялся, в чат может прийти вторая копия. Параметры `--output`, `--asr-python` и `--models` позволяют задать каталог данных, интерпретатор и каталог весов. [План этапа](docs/step-7/plan.md)
+```bash
+export TG_NOTIFY_ENV="$HOME/.config/meetkeeper-bot.env"
+.venv/bin/python -m meetkeeper.telegram --output "$HOME/MeetKeeper" \
+  --asr-python "$PWD/.venv-asr/bin/python" --models "$PWD/.venv-asr/models"
+```
+
+После сообщения `meetkeeper.telegram ready` отправьте `/status`, затем сообщение с одной своей ссылкой. Слушатель обрабатывает свежие сообщения из настроенного личного чата. На бота нужен один слушатель. Он ведёт одну встречу за раз, включая распознавание. `/status` показывает состояние, `/stop` завершает запись, `/retry` повторяет доставку сохранённых документов. Ctrl+C завершает слушатель.
+
+Текст сохраняется под `$HOME/MeetKeeper/telegram`. В чат отправляется документ `transcript.md` с итогом GigaAM. При сбое ASR слушатель сообщает об ошибке и сохраняет запись для разбора. Если Telegram принял документ, но ответ потерялся, повтор доставки может дать вторую копию. При неподтверждённом маршруте WAV сохраняется под именем `audio-unverified.wav`, а итог из него не формируется.
+
+## Локальные тесты и пробная встреча
+
+```bash
+.venv/bin/python -m unittest discover -s tests
+```
+
+Тесты используют моки и локальные фикстуры. Для браузерных и аудиотестов нужен Chrome на отдельном дисплее Xvfb и изолированный PipeWire-Pulse с виртуальным выходом по умолчанию. Укажите адрес его сокета в `PULSE_SERVER` и включите аудиотесты через `MEETKEEPER_TEST_AUDIO=1`. Для проверки живого допуска проведите по короткой тестовой встрече в Meet и Телемосте. Впустите бота, произнесите реплику, завершите запись и сопоставьте WAV, итоговый Markdown и документ из Telegram. Точность распознавания и имён зависит от звука, перебиваний и доступных событий площадки. После обновления интерфейса площадки проверьте допуск и выключение камеры и микрофона заново.

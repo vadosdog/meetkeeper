@@ -206,17 +206,35 @@ function shortcutControls(mode) {
   const panel = byId('cc-panel-button');
   panel.setAttribute('aria-pressed', String(mode === 'shortcut-enabled'));
   panel.onclick = () => console.log('unexpected-cc-click');
+  let shortcuts = 0;
+  panel.onmouseenter = () => {
+    if (!mode.startsWith('shortcut-retry-')) return;
+    console.log('cc-panel-hover');
+    if (mode === 'shortcut-retry-direct') {
+      const action = document.createElement('button');
+      action.textContent = 'Turn on captions';
+      action.onclick = () => {
+        console.log('cc-toggle-click');
+        enable();
+      };
+      room.append(action);
+    }
+  };
   if (mode === 'shortcut-enabled') wait(2000, finish);
   const failsafe = wait(8000, finish);
   document.addEventListener('keydown', event => {
     if (event.key !== 'c') return;
     console.log(lobby.hidden ? 'cc-shortcut' : 'unexpected-early-shortcut');
+    if (++shortcuts === 1 && mode.startsWith('shortcut-retry-')) return;
+    enable();
+  });
+  function enable() {
     panel.setAttribute('aria-pressed', 'true');
     if (mode === 'shortcut-enabled') return;
     clearTimeout(failsafe);
     wait(650, showModernCaptions);
     wait(2500, finish);
-  });
+  }
   function showModernCaptions() {
     room.insertAdjacentHTML('beforeend', '<span id="cc-region-name" hidden>Автоматические субтитры</span>' +
       '<div id="modern-cc" role="region" aria-labelledby="cc-region-name"></div>' +

@@ -17,7 +17,7 @@ from playwright.sync_api import Error as BrowserError, sync_playwright
 from meetkeeper import __main__ as cli
 from meetkeeper import google_meet
 
-URL = "https://meet.google.com/abc-defg-hij"
+URL = "https://meet.google.com/tst-fixt-aaa"
 
 
 class GoogleMeetCLI(unittest.TestCase):
@@ -25,11 +25,11 @@ class GoogleMeetCLI(unittest.TestCase):
         for suffix in ("", "/", "?authuser=1"):
             self.assertEqual(google_meet.link(URL + suffix), URL + suffix)
         for url in (
-            "http://meet.google.com/abc-defg-hij",
-            "https://meet.google.com.evil/abc-defg-hij",
-            "https://name@meet.google.com/abc-defg-hij",
-            "https://meet.google.com:444/abc-defg-hij",
-            "https://meet.google.com/abc-defg-hij/extra",
+            "http://meet.google.com/tst-fixt-aaa",
+            "https://meet.google.com.evil/tst-fixt-aaa",
+            "https://fixture@meet.google.com/tst-fixt-aaa",
+            "https://meet.google.com:444/tst-fixt-aaa",
+            "https://meet.google.com/tst-fixt-aaa/extra",
             "https://meet.google.com/invalid",
         ):
             with self.subTest(url=url), self.assertRaises(argparse.ArgumentTypeError):
@@ -39,7 +39,7 @@ class GoogleMeetCLI(unittest.TestCase):
         for main, profile_name, url, ignored in (
             (google_meet.main, google_meet.PROFILE, URL,
              ["--mute-audio", "--password-store=basic", "--use-mock-keychain"]),
-            (cli.main, "chrome", "https://telemost.yandex.ru/j/123", ["--mute-audio"]),
+            (cli.main, "chrome", "https://telemost.yandex.ru/j/990", ["--mute-audio"]),
         ):
             with self.subTest(profile=profile_name), tempfile.TemporaryDirectory() as temp:
                 profile = Path(temp, "meetkeeper", profile_name)
@@ -182,7 +182,7 @@ class GoogleMeetBrowser(unittest.TestCase):
             parts = urlsplit(route.request.url)
             if route.request.resource_type == "document":
                 opened.append(route.request.url)
-            if parts.hostname == "meet.google.com" and parts.path == "/abc-defg-hij":
+            if parts.hostname == "meet.google.com" and parts.path == "/tst-fixt-aaa":
                 route.fulfill(content_type="text/html", body=html.replace("SCENARIO", scenario))
             else:
                 route.abort()
@@ -403,6 +403,181 @@ class GoogleMeetBrowser(unittest.TestCase):
         self.assertEqual(transcript, google_meet.CC_SILENT + "\n")
         self.assertEqual([e["stage"] for e in events if e["event"] == "captions_activation"], ["enabled"])
 
+    def test_caption_retry_recovers_named_region_through_cli(self):
+        for mode, second_message, second_stage in (
+            ("direct", "cc-toggle-click", "click_attempted"),
+            ("key", "cc-shortcut", "shortcut_attempted"),
+        ):
+            with self.subTest(mode=mode):
+                events, transcript, messages = self.run_room(
+                    f"cc-shortcut-retry-{mode}", "meeting_ended", with_transcript=True,
+                )
+                self.assertEqual(messages, ["cc-shortcut", "cc-panel-hover", second_message])
+                activation = [e for e in events if e["event"] == "captions_activation"]
+                commands = [e for e in activation if e["stage"] in ("click_attempted", "shortcut_attempted")]
+                self.assertEqual([(e["stage"], e["attempt"]) for e in commands],
+                                 [("shortcut_attempted", 1), (second_stage, 2)])
+                self.assertGreaterEqual(commands[1]["audio_s"] - commands[0]["audio_s"], 2.0)
+                self.assertEqual([(e["attempt"], e["reason"]) for e in activation if e["stage"] == "unconfirmed"],
+                                 [(1, "confirmation_timeout")])
+                self.assertEqual(activation[-1]["stage"], "enabled")
+                self.assertIn("Ира — Meeting ended", transcript)
+                self.assertEqual(self.caption_data["replies"][0]["name"], "Ира")
+
+    def test_caption_retry_guards_after_first_command(self):
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        self.assertIsNotNone(chrome)
+        panel = '<button aria-label="Captions and translation" aria-pressed="false">CC</button>'
+        with sync_playwright() as pw, patch.object(google_meet, "time") as clock:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            for case, changed in (
+                ("unknown", panel.replace(' aria-pressed="false"', '')),
+                ("duplicates", panel + '<button>Turn on captions</button>' * 2),
+                ("focus", panel + '<textarea autofocus></textarea>'),
+                ("dialog", panel + '<div role="dialog">Диалог</div>'),
+                ("settings", panel + '<button>Caption language: English</button>'),
+                ("inactive", panel + '<button>Turn on captions</button>'),
+                ("late_on", panel.replace('="false"', '="true"') + '<button>Turn on captions</button>'),
+                ("on_at_deadline", panel.replace('="false"', '="true"')),
+            ):
+                with self.subTest(case=case):
+                    page.set_content(panel)
+                    collector = google_meet.Captions(Path("."), Mock())
+                    clock.monotonic.return_value = 10.0
+                    collector.observe(page, None, 1, active=True)
+                    self.assertEqual(collector.activation_commands, 1)
+                    clock.monotonic.return_value = 11.9
+                    collector.observe(page, None, 50, active=True)
+                    self.assertEqual(collector.activation_commands, 1)
+                    page.set_content(changed)
+                    if case == "focus":
+                        page.locator("textarea").focus()
+                    if case == "late_on":
+                        collector.observe(page, None, 51, active=True)
+                        page.set_content(panel)
+                    clock.monotonic.return_value = 12.0
+                    for observed in (52, 53):
+                        collector.observe(page, None, observed, active=case != "inactive")
+                    self.assertEqual(collector.activation_commands, 1)
+                    confirmed = case in {"late_on", "on_at_deadline"}
+                    self.assertEqual(collector.activation_confirmed, confirmed)
+                    self.assertEqual("unconfirmed" in collector.activation_stages, not confirmed)
+            browser.close()
+
+    def test_caption_retry_counts_timed_out_clicks(self):
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        self.assertIsNotNone(chrome)
+        with sync_playwright() as pw, patch.object(google_meet, "time") as clock, \
+                patch.object(google_meet, "click_caption", return_value=False) as click:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            page.set_content('<button>Turn on captions</button>')
+            collector = google_meet.Captions(Path("."), Mock())
+            for now in (10, 11.9, 12, 14, 16):
+                clock.monotonic.return_value = now
+                collector.observe(page, None, now, active=True)
+            self.assertEqual(click.call_count, 2)
+            self.assertEqual(collector.activation_commands, 2)
+            self.assertNotIn("clicked", collector.activation_stages)
+            self.assertIsNone(collector.confirmation_deadline)
+            browser.close()
+
+    def test_caption_mixed_panels_keep_enabled_state(self):
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        self.assertIsNotNone(chrome)
+        old_panel = '<button aria-label="Captions and translation" aria-pressed="false">CC</button>'
+        with sync_playwright() as pw, patch.object(google_meet, "time") as clock:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            page.set_content(old_panel)
+            page.evaluate("""() => {
+                document.addEventListener('keydown', event => {
+                    if (event.key !== 'c') return;
+                    const panel = document.querySelector('[data-tooltip]');
+                    if (panel) {
+                        panel.setAttribute('aria-pressed', 'false');
+                    } else {
+                        document.body.insertAdjacentHTML('beforeend',
+                            '<button data-tooltip="Captions and translation" aria-pressed="true">CC</button>');
+                    }
+                });
+            }""")
+            collector = google_meet.Captions(Path("."), Mock())
+            clock.monotonic.return_value = 10
+            collector.observe(page, None, 1, active=True)
+            clock.monotonic.return_value = 12
+            collector.observe(page, None, 3, active=True)
+            self.assertEqual(collector.activation_commands, 1)
+            self.assertTrue(collector.activation_confirmed)
+            self.assertNotIn("unconfirmed", collector.activation_stages)
+            self.assertEqual(page.locator("[data-tooltip]").get_attribute("aria-pressed"), "true")
+
+            for label_type in ("aria-label", "data-tooltip"):
+                with self.subTest(label_type=label_type):
+                    page.set_content(old_panel +
+                                     f'<button {label_type}="Captions and translation" aria-pressed="true">CC</button>'
+                                     '<button onclick="this.remove()">Turn on captions</button>')
+                    collector = google_meet.Captions(Path("."), Mock())
+                    collector.observe(page, None, 1, active=True)
+                    self.assertTrue(collector.activation_confirmed)
+                    self.assertEqual(collector.activation_commands, 0)
+                    self.assertEqual(page.get_by_role("button", name="Turn on captions").count(), 1)
+            browser.close()
+
+    def test_caption_retry_exhaustion_late_block_and_reconnect(self):
+        chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+        self.assertIsNotNone(chrome)
+        panel = '<button aria-label="Captions and translation" aria-pressed="false">CC</button>'
+        with sync_playwright() as pw, tempfile.TemporaryDirectory() as temp, \
+                patch.object(google_meet, "time") as clock:
+            browser = pw.chromium.launch(executable_path=chrome)
+            page = browser.new_page()
+            page.route("**/*", lambda route: route.fulfill(content_type="text/html", body=panel))
+            page.goto(URL)
+            folder = Path(temp)
+            collector = google_meet.Captions(folder, Mock())
+            collector.connected(0)
+            clock.monotonic.return_value = 10
+            collector.read(page, 1, active=True)
+            clock.monotonic.return_value = 12
+            collector.read(page, 3, active=True)
+            self.assertEqual(collector.activation_commands, 1)
+            collector.read(page, 3.2, active=True)
+            clock.monotonic.return_value = 14
+            collector.read(page, 5.2, active=True)
+            collector.read(page, 6, active=True)
+            self.assertEqual(collector.activation_commands, 2)
+
+            page.set_content(panel + '<div jsname="tgaKEf"><div jsname="YSxPC">'
+                             '<span jsname="r4nke">Стенд</span><span jsname="bVV8Bd">Поздний блок</span>'
+                             '</div></div>')
+            collector.read(page, 7, active=True)
+            self.assertTrue(collector.activation_confirmed)
+            collector.close_connection(8)
+            page.set_content(panel)
+            collector.connected(9)
+            collector.read(page, 10, active=True)
+            self.assertEqual(collector.activation_commands, 1)
+            self.assertFalse(collector.activation_confirmed)
+            collector.close_connection(11)
+            collector.close_connection(11)
+            collector.finish(partial=False)
+            activations = [call.kwargs for call in collector.journal.event.call_args_list
+                           if call.args == ("captions_activation",)]
+            self.assertEqual([e for e in activations if e["stage"] == "unconfirmed"], [
+                dict(stage="unconfirmed", attempt=1, reason="confirmation_timeout"),
+                dict(stage="unconfirmed", attempt=2, reason="confirmation_timeout"),
+                dict(stage="unconfirmed", attempt=1, reason="connection_ended"),
+            ])
+            self.assertEqual([e["attempt"] for e in activations if e["stage"] == "shortcut_attempted"], [1, 2, 1])
+            self.assertNotIn("Поздний блок", str(activations))
+            self.assertIn("Стенд — Поздний блок", (folder / "transcript.md").read_text())
+            data = json.loads((folder / "captions.json").read_text())
+            self.assertEqual([(r["name"], r["connection"]) for r in data["replies"]], [("Стенд", 0)])
+            self.assertEqual([(c["start"], c["end"]) for c in data["connections"]], [(0, 8), (9, 11)])
+            browser.close()
+
     def test_caption_shortcut_guards_and_direct_priority(self):
         chrome = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
         self.assertIsNotNone(chrome)
@@ -413,6 +588,7 @@ class GoogleMeetBrowser(unittest.TestCase):
             for content, editor in (
                 (panel.replace(' aria-pressed="false"', ''), None),
                 (panel * 2, None),
+                (panel + '<button data-tooltip="Captions and translation" aria-pressed="false">CC</button>', None),
                 (panel + '<div role="dialog">Диалог</div>', None),
                 (panel + '<textarea></textarea>', 'textarea'),
                 (panel + '<div contenteditable>Черновик</div>', '[contenteditable]'),
@@ -427,7 +603,7 @@ class GoogleMeetBrowser(unittest.TestCase):
                         page.locator(editor).focus()
                     collector = google_meet.Captions(Path("."), Mock())
                     collector.observe(page, None, 1, active=True)
-                    self.assertFalse(collector.attempted)
+                    self.assertEqual(collector.activation_commands, 0)
                     self.assertIsNone(page.locator("body").get_attribute("data-key"))
             page.set_content(panel)
             page.evaluate("() => { window.onkeydown = () => { window.keyCount = (window.keyCount || 0) + 1; }; }")

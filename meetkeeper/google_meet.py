@@ -319,6 +319,8 @@ CC_UNAVAILABLE = "Субтитры недоступны"
 CC_SETUP = "Требуется настройка языка субтитров"
 CC_SILENT = "Субтитры включены, реплики не получены"
 CC_PARTIAL = "Сохранён неполный транскрипт"
+CC_MAX_COMMANDS = 2
+CC_CONFIRMATION_SECONDS = 2.0
 
 
 def caption_action(page, labels, *, panel=False):
@@ -386,23 +388,27 @@ def click_caption(button):
 
 
 def caption_panel_state(page, *, for_shortcut=False):
-    panels = page.get_by_role("button", name=re.compile(rf"^(?:{CC_PANEL})$", re.I))
-    return panels.evaluate_all(f"""(els, forShortcut) => {{
+    panels = caption_action(page, CC_PANEL, panel=True)
+    # Подсказка подтверждает ON, но для клавиши сохраняем проверку доступного имени.
+    shortcut_named = for_shortcut and len(visible(
+        page.get_by_role("button", name=re.compile(rf"^(?:{CC_PANEL})$", re.I))
+    )) == 1
+    return panels.evaluate_all(f"""(els, [forShortcut, shortcutNamed]) => {{
         const panels = els.filter({VISIBLE});
+        if (panels.some(panel => panel.getAttribute('aria-pressed') === 'true')) return 'true';
         if (panels.length !== 1) return null;
         const panel = panels[0];
-        if (panel.closest({DIALOG!r})) return null;
         const pressed = panel.getAttribute('aria-pressed');
         if (!forShortcut) return pressed;
         let focused = document.activeElement;
         while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement;
-        if (panel.matches(':disabled') || panel.closest('[aria-disabled="true"]') ||
+        if (!shortcutNamed || panel.matches(':disabled') || panel.closest('[aria-disabled="true"]') ||
                 [...document.querySelectorAll({DIALOG!r})].some({VISIBLE}) ||
                 focused?.isContentEditable ||
                 focused?.closest('input, textarea, select, iframe, [role="textbox"], [role="combobox"], [role="searchbox"]'))
             return null;
         return pressed;
-    }}""", for_shortcut)
+    }}""", [for_shortcut, shortcut_named])
 
 
 def russian_profile(page):
@@ -451,7 +457,9 @@ class Captions:
         self.reset()
 
     def reset(self):
-        self.attempted = False
+        self.activation_commands = 0
+        self.confirmation_deadline = None
+        self.activation_confirmed = False
         self.hover_attempted = False
         self.activation_stages = set()
         self.enabled = False
@@ -483,6 +491,7 @@ class Captions:
     def close_connection(self, end):
         connection = self.connections[-1]
         if connection["end"] is None:
+            self.unconfirmed("connection_ended")
             connection["end"] = end
             gaps = connection["gaps"]
             if gaps and gaps[-1][1] is None:
@@ -490,7 +499,7 @@ class Captions:
 
     def observe(self, page, captions, observed, *, active):
         try:
-            enabled, toggle = caption_switch(page, captions)
+            enabled, _ = caption_switch(page, captions)
             if not enabled and caption_panel_state(page) == "true":
                 enabled = True
             if enabled is not None:
@@ -506,52 +515,85 @@ class Captions:
         finally:
             # При обрыве связи сохраняем полученный снимок по последнему известному режиму.
             self.capture(captions, observed)
-        if self.enabled:
-            self.activation_event("enabled")
+            if self.enabled or captions:
+                self.confirm_activation()
+        if (self.confirmation_deadline is not None
+                and time.monotonic() >= self.confirmation_deadline):
+            self.unconfirmed("confirmation_timeout")
         if not active:
             return
         configuration_failed = self.settings_pending
         if len(dialogs) == 1 and len(visible(page.locator(DIALOG))) == 1:
             configuration_failed = not self.configure(dialogs[0])
-        elif not self.needs_setup and not self.attempted and not self.enabled:
-            self.activate(page, captions, toggle)
+        elif (not self.needs_setup and not self.activation_confirmed
+              and self.confirmation_deadline is None and self.activation_commands < CC_MAX_COMMANDS):
+            self.activate(page, captions)
         if (self.wrong_language or configuration_failed) and not self.reported_setup:
             self.journal.event("captions_setup", status=CC_SETUP)
             self.reported_setup = True
 
-    def activate(self, page, captions, toggle):
+    def activate(self, page, captions):
+        enabled, toggle = caption_switch(page, captions)
+        if enabled or caption_panel_state(page) == "true":
+            self.enabled = True
+            self.confirm_activation()
+            return
         if visible(page.locator(DIALOG)):
             return
         if toggle is not None:
-            enabled, toggle = caption_switch(page, captions)
-            if caption_panel_state(page) == "true":
-                enabled, toggle = True, None
-            if enabled is not None:
-                self.enabled = enabled
-            if toggle is not None and not visible(page.locator(DIALOG)):
-                panel = caption_action(page, CC_PANEL, panel=True)
-                if not toggle.and_(panel).count():
-                    self.attempted = True
-                    self.activation_event("action_found")
-                    self.activation_event("click_attempted")
-                    if click_caption(toggle):
-                        self.activation_event("clicked")
+            panel = caption_action(page, CC_PANEL, panel=True)
+            if not toggle.and_(panel).count():
+                if caption_panel_state(page) == "true":
+                    self.enabled = True
+                    self.confirm_activation()
+                elif not visible(page.locator(DIALOG)):
+                    self.activation_command(page, toggle)
             return
-        if caption_panel_state(page) == "false" and not visible(
-                caption_action(page, CC_ON).or_(caption_action(page, CC_OFF))):
-            if caption_panel_state(page, for_shortcut=True) == "false":
-                self.attempted = True
-                self.activation_event("action_found")
-                self.activation_event("shortcut_attempted")
-                page.keyboard.press("c")
+        if visible(caption_action(page, CC_ON).or_(caption_action(page, CC_OFF))):
+            return
+        if self.activation_commands and not self.hover_attempted:
+            self.hover_panel(page)
+            if self.hover_attempted:
                 return
-        if not self.hover_attempted:
+        panel_state = caption_panel_state(page, for_shortcut=True)
+        if panel_state == "true":
+            self.enabled = True
+            self.confirm_activation()
+        elif panel_state == "false":
+            self.activation_command(page, None)
+        elif not self.hover_attempted:
             self.hover_panel(page)
 
-    def activation_event(self, stage):
-        if stage not in self.activation_stages:
+    def activation_command(self, page, toggle):
+        self.activation_commands += 1
+        self.hover_attempted = False
+        attempt = self.activation_commands
+        self.activation_event("action_found", attempt=attempt)
+        try:
+            if toggle is None:
+                self.activation_event("shortcut_attempted", attempt=attempt)
+                page.keyboard.press("c")
+            else:
+                self.activation_event("click_attempted", attempt=attempt)
+                if click_caption(toggle):
+                    self.activation_event("clicked", attempt=attempt)
+        finally:
+            self.confirmation_deadline = time.monotonic() + CC_CONFIRMATION_SECONDS
+
+    def confirm_activation(self):
+        self.activation_confirmed = True
+        self.confirmation_deadline = None
+        self.activation_event("enabled")
+
+    def unconfirmed(self, reason):
+        if self.confirmation_deadline is not None:
+            self.confirmation_deadline = None
+            self.activation_event("unconfirmed", attempt=self.activation_commands, reason=reason)
+
+    def activation_event(self, stage, **details):
+        if details or stage not in self.activation_stages:
             self.activation_stages.add(stage)
-            self.journal.event("captions_activation", stage=stage)
+            self.journal.event("captions_activation", stage=stage, **details)
 
     def hover_panel(self, page):
         from playwright.sync_api import TimeoutError

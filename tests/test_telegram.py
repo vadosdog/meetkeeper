@@ -19,20 +19,19 @@ from aiogram.methods import GetMe
 from aiogram.types import Message, Update
 
 from meetkeeper import telegram
-from meetkeeper.telegram_jobs import Executor, INHIBIT_HELPER, Job, ProducerStuck, State, lock
+from meetkeeper.telegram_jobs import Executor, INHIBIT_HELPER, Job, MEET_ASR, ProducerStuck, State, lock
 
 
 TOKEN = "900000:synthetic_test_token"
 OWNER = 880000
-MEET = "https://meet.google.com/abc-defg-hij"
-TELEMOST = "https://telemost.yandex.ru/j/123?item=test"
+MEET = "https://meet.google.com/tst-fixt-aaa"
+TELEMOST = "https://telemost.yandex.ru/j/990?item=test"
 USER = {"id": OWNER, "is_bot": False, "first_name": "Владелец"}
 CHAT = {"type": "private", "id": OWNER}
-DATE = int(time.time()) + 60
 
 
 def message(text=None, **fields):
-    return {"message_id": 1, "date": DATE, "chat": CHAT, "from": USER, "text": text} | fields
+    return {"message_id": 1, "date": int(time.time()) + 60, "chat": CHAT, "from": USER, "text": text} | fields
 
 
 def update(number, text=None, **fields):
@@ -58,16 +57,17 @@ def make_job(listener, number, phase="starting", **fields):
 
 class Input(unittest.TestCase):
     def test_owner_requires_strictly_new_message(self):
-        fresh = Message.model_validate(message(MEET, date=DATE))
-        self.assertTrue(telegram.owned(fresh, OWNER, DATE - 1))
-        self.assertFalse(telegram.owned(fresh, OWNER, DATE))
+        date = int(time.time())
+        fresh = Message.model_validate(message(MEET, date=date))
+        self.assertTrue(telegram.owned(fresh, OWNER, date - 1))
+        self.assertFalse(telegram.owned(fresh, OWNER, date))
 
     def test_links(self):
         for body, expected in {
-            f"Созвон ({TELEMOST})": {TELEMOST: ("telemost", "123")},
-            f"{MEET} и {MEET}": {MEET: ("meet", "abc-defg-hij")},
-            "https://meet.google.com.evil.example/abc-defg-hij": {},
-            "https://meet.google.com/abc-defg-hij/extra": {},
+            f"Созвон ({TELEMOST})": {TELEMOST: ("telemost", "990")},
+            f"{MEET} и {MEET}": {MEET: ("meet", "tst-fixt-aaa")},
+            "https://meet.google.com.evil.example/tst-fixt-aaa": {},
+            "https://meet.google.com/tst-fixt-aaa/extra": {},
             f"https://example.test/redirect={MEET}": {},
             f"{MEET}\\evil": {},
             f"{MEET}?data=abc\x00def": {},
@@ -76,8 +76,8 @@ class Input(unittest.TestCase):
         }.items():
             with self.subTest(body=body):
                 self.assertEqual(telegram.links(Message.model_validate(message(body))), expected)
-        self.assertEqual(telegram.candidate("https://telemost.360.yandex.ru/private-join/123/"),
-                         ("telemost", "123"))
+        self.assertEqual(telegram.candidate("https://telemost.360.yandex.ru/private-join/990/"),
+                         ("telemost", "990"))
 
     def test_entities_use_utf16_and_validate_boundaries(self):
         # Ссылка примыкает к буквам и попадает только через сущность url.
@@ -141,9 +141,10 @@ RECORDER = r"""
 import json, os, signal, subprocess, sys, time, wave
 from pathlib import Path
 
-root, mode, platform = sys.argv[1:]
+root, mode, platform, artifact = sys.argv[1:]
 print("вывод рекордера", flush=True)
 root = Path(root)
+assert json.loads((root / "state.json").read_text())["artifact"] == artifact
 assert not {"TG_BOT_TOKEN", "TG_CHAT_ID", "TG_NOTIFY_ENV"} & os.environ.keys()
 assert sys.stdin.read() == ""
 folder = root / "recording"
@@ -193,18 +194,31 @@ else:
         out.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
         out.writeframes(b"\0\1"*16)
     emit("entered")
+    if mode == "truncated_wav":
+        with (folder / "audio.wav").open("r+b") as out:
+            out.truncate(50)
+        emit("stopped", reason="meeting_ended")
+        sys.exit(0)
     if mode == "reconnect":
         emit("connection_lost")
         emit("waiting_admission")
         emit("connection_restored")
         with events.open("a") as out:
             out.write('{"event":"connection_lost"}')
-    if mode in {"done", "partial", "missing"}:
+    if mode in {"done", "partial", "missing", "caption_gap", "cc_save_error", "cc_and_room_error",
+                "no_final_event"}:
         if platform == "meet" and mode != "missing":
             (folder / "transcript.md").write_text("# Test\n")
-            emit("transcript", partial=mode == "partial")
-        emit("stopped", reason="error" if mode == "partial" else "meeting_ended")
-        sys.exit(1 if mode == "partial" else 0)
+            (folder / "captions.json").write_text("{}")
+            emit("transcript", partial=mode in {"partial", "caption_gap"})
+        if mode in {"cc_save_error", "cc_and_room_error"}:
+            emit("transcript_error", code="captions_save_failed")
+            phase = "room" if mode == "cc_and_room_error" else "save"
+            emit("run_failed", phase=phase, code=phase + "_failed")
+        failed = mode in {"partial", "cc_save_error", "cc_and_room_error"}
+        if mode != "no_final_event":
+            emit("stopped", reason="error" if failed else "meeting_ended")
+        sys.exit(1 if failed else 0)
 while True:
     time.sleep(.02)
 """
@@ -217,7 +231,18 @@ assert sys.stdin.read() == ""
 folder = Path(sys.argv[1])
 with (folder.parent / "asr").open("a") as count:
     count.write("1")
-(folder / "transcript.md").write_text("# ASR\n")
+mode, target = sys.argv[2:]
+if target != "transcript.md":
+    import json
+    state = json.loads((folder.parent / "state.json").read_text())
+    assert state["artifact"] == target
+    assert state["phase"] == "asr"
+if mode == "error":
+    sys.exit(1)
+if mode != "no_output":
+    text = "> Голосовые группы недоступны.\n\n# ASR\n" if mode == "diarization_unavailable" else "# ASR\n"
+    (folder / target).write_text(text)
+sys.exit(1 if mode == "output_then_error" else 0)
 """
 
 
@@ -229,6 +254,7 @@ class FakeExecutor(Executor):
     def __init__(self):
         super().__init__(Path("unused"), Path("unused"))
         self.mode = "done"
+        self.asr_mode = "done"
         self.inhibitor = None
         self.urls = []
         self.procs = []
@@ -243,13 +269,16 @@ class FakeExecutor(Executor):
     async def recorder(self, active, fd, writer):
         self.urls.append(active.url)
         process = await self.spawn_recorder(sys.executable, "-c", RECORDER, str(active.job.path), self.mode,
-                                   active.job.state.platform, pass_fds=(fd, writer))
+                                           active.job.state.platform, active.job.state.artifact,
+                                           pass_fds=(fd, writer))
         self.procs.append(process)
         return process
 
-    async def asr(self, folder, fd):
+    async def asr(self, folder, fd, *, meet_output=None):
         self.assert_inhibitor_ended()
-        process = await self.spawn(sys.executable, "-c", ASR, str(folder), pass_fds=(fd,))
+        target = meet_output.name if meet_output else "transcript.md"
+        process = await self.spawn(sys.executable, "-c", ASR, str(folder), self.asr_mode, target,
+                                   pass_fds=(fd,))
         return await process.wait()
 
     def assert_inhibitor_ended(self):
@@ -361,6 +390,7 @@ class Processes(unittest.IsolatedAsyncioTestCase):
         self.handle(4, "/stop")
         await self.listener.work
         self.assertEqual(active.job.state.phase, "pending")
+        self.assertTrue(active.job.state.partial)
         messages = self.take_messages()
         self.assertIn(telegram.POSITIONS["reconnecting"], messages)
         self.assertNotIn(telegram.POSITIONS["waiting"], messages)
@@ -372,19 +402,51 @@ class Processes(unittest.IsolatedAsyncioTestCase):
         for number, (url, mode, expected) in enumerate((
             (MEET, "done", "pending"), (TELEMOST, "done", "pending"),
             (TELEMOST, "partial", "pending"), (TELEMOST, "deny", "interrupted"),
-            (MEET, "missing", "interrupted"), (MEET, "early", "interrupted"),
+            (MEET, "missing", "pending"), (MEET, "early", "interrupted"),
+            (MEET, "truncated_wav", "interrupted"),
+            (MEET, "caption_gap", "pending"), (MEET, "cc_save_error", "pending"),
+            (MEET, "cc_and_room_error", "pending"), (MEET, "no_final_event", "pending"),
         ), 1):
             self.executor.mode = mode
             self.handle(number, url)
             job = self.listener.active.job
             await self.listener.work
             self.assertEqual(job.state.phase, expected)
-            self.assertEqual(job.state.partial, mode == "partial")
-            if url == TELEMOST and mode != "deny":
+            self.assertEqual(job.state.partial, mode in {"partial", "cc_and_room_error", "no_final_event"})
+            if expected == "pending":
                 self.assertEqual((job.path / "asr").read_text(), "1")
+                self.assertEqual(job.transcript().read_bytes(), b"# ASR\n")
             else:
                 self.assertFalse((job.path / "asr").exists())
             self.assertEqual(self.executor.inhibitor.returncode, 0)
+
+    async def test_meet_asr_errors_keep_recording_and_cc(self):
+        for number, mode in enumerate(("error", "no_output", "output_then_error"), 1):
+            self.executor.asr_mode = mode
+            self.handle(number, MEET)
+            job = self.listener.active.job
+            await self.listener.work
+            self.assertEqual(job.state.phase, "interrupted")
+            self.assertEqual((job.path / "asr").read_text(), "1")
+            self.assertEqual((job.folder() / "transcript.md").read_bytes(), b"# Test\n")
+            self.assertTrue((job.folder() / "audio.wav").is_file())
+            self.assertTrue((job.folder() / "events.jsonl").is_file())
+            self.assertTrue((job.folder() / "captions.json").is_file())
+            self.assertTrue(any("Не удалось распознать" in text for text in self.take_messages()))
+
+    async def test_asr_calls_cli_with_explicit_meet_target(self):
+        folder = self.root
+        executor = Executor(Path("python-asr"), Path("models"))
+        with patch.object(executor, "spawn") as spawn:
+            spawn.return_value.returncode = 0
+            async def wait():
+                return 0
+            spawn.return_value.wait = wait
+            self.assertEqual(await executor.asr(folder, 12, meet_output=folder / MEET_ASR), 0)
+            spawn.assert_awaited_once_with(
+                "python-asr", "-m", "meetkeeper.transcribe", str(folder), "--models", "models",
+                "--platform", "google_meet", "--output", str(folder / MEET_ASR), pass_fds=(12,),
+            )
 
     def test_private_artifact_paths(self):
         job = make_job(self.listener, 1)
@@ -412,6 +474,17 @@ class Processes(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(job.path, self.listener.recovering)
         self.assertEqual(self.listener.jobs[job.path].state.phase, "pending")
         self.assertEqual(self.executor.urls, [])
+
+    def test_artifact_state_legacy_and_fixed_names(self):
+        job = make_job(self.listener, 1)
+        path = job.path / "state.json"
+        state = json.loads(path.read_text())
+        state.pop("artifact")
+        path.write_text(json.dumps(state))
+        self.assertEqual(Job.load(job.path, self.listener.binding).transcript().name, "transcript.md")
+        for platform, target in (("meet", "../transcript.md"), ("meet", None), ("telemost", MEET_ASR)):
+            path.write_text(json.dumps(state | {"platform": platform, "artifact": target}))
+            self.assertIsNone(Job.load(job.path, self.listener.binding))
 
 
 class FakeAPI:
@@ -462,7 +535,7 @@ class FakeAPI:
                     return self.error(self.document_errors.popleft())
             else:
                 self.messages.append((chat, form["text"]))
-            result = {"message_id": 1, "date": DATE, "chat": CHAT}
+            result = {"message_id": 1, "date": int(time.time()), "chat": CHAT}
         else:
             return self.error(404)
         return web.json_response({"ok": True, "result": result})
@@ -510,7 +583,7 @@ class LocalAPI(unittest.IsolatedAsyncioTestCase):
     async def test_poll_owner_fresh_forward_duplicate_second_room_conflict(self):
         self.executor.mode = "after"
         self.api.poll_errors.append("disconnect")
-        old_origin = {"type": "hidden_user", "date": DATE - 100, "sender_user_name": "Исходник"}
+        old_origin = {"type": "hidden_user", "date": int(time.time()) - 100, "sender_user_name": "Исходник"}
         mixed = [
             update(1, MEET, date=0),
             update(2, MEET, chat=CHAT | {"id": 7}),
@@ -521,7 +594,7 @@ class LocalAPI(unittest.IsolatedAsyncioTestCase):
             {"update_id": 7, "edited_message": message(MEET)},
             update(8, TELEMOST, forward_origin=old_origin),
             update(8, MEET),
-            update(9, "https://telemost.360.yandex.ru/private-join/123/"),
+            update(9, "https://telemost.360.yandex.ru/private-join/990/"),
             update(10, MEET),
         ]
         self.api.queue.extend(mixed)
@@ -615,6 +688,117 @@ class LocalAPI(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.executor.urls, [])
         self.assertEqual(len(self.api.documents), 5)
         self.assertTrue(all(row[3] for row in self.api.documents))
+
+    async def test_new_meet_delivers_asr_and_recovers_partial(self):
+        listener = self.listener()
+        missing = make_job(listener, 1, "asr", artifact=MEET_ASR)
+        finished = make_job(listener, 2, "asr", artifact=MEET_ASR, partial=True)
+        (finished.folder() / MEET_ASR).write_bytes(b"# Recovered ASR\n")
+        for number, phase, platform in ((3, "recording", "meet"), (4, "pending", "meet"),
+                                        (5, "asr", "telemost")):
+            legacy = make_job(listener, number, phase)
+            path = legacy.path / "state.json"
+            state = json.loads(path.read_text())
+            state.pop("artifact")
+            path.write_text(json.dumps(state | {"platform": platform}))
+
+        worker = await self.launch(listener)
+        await until(lambda: len(self.api.documents) == 4)
+        self.assertEqual(listener.jobs[missing.path].state.phase, "interrupted")
+        self.assertEqual(self.api.documents[0][2], b"# Recovered ASR\n")
+        self.assertTrue(self.api.documents[0][3])
+        self.assertEqual([row[2] for row in self.api.documents[1:]],
+                         ["Синтетический Markdown".encode()] * 3)
+        self.assertEqual(self.executor.urls, [])
+
+        self.executor.mode = "caption_gap"
+        self.api.queue.append(update(10, MEET))
+        await until(lambda: len(self.api.documents) == 5)
+        await until(lambda: all(job.state.phase in {"delivered", "interrupted"}
+                                for job in listener.jobs.values()))
+        new = next(job for job in listener.jobs.values() if job.path.name.endswith("-10"))
+        self.assertEqual(new.state.artifact, MEET_ASR)
+        self.assertEqual(self.api.documents[-1][2:4], (b"# ASR\n", None))
+        self.assertEqual((new.folder() / "transcript.md").read_bytes(), b"# Test\n")
+        self.assertEqual((new.path / "asr").read_text(), "1")
+
+        self.executor.mode = "reconnect"
+        self.api.queue.append(update(11, MEET))
+        await until(lambda: listener.active and listener.active.connection_lost)
+        self.api.queue.append(update(12, "/stop"))
+        await until(lambda: len(self.api.documents) == 6)
+        disconnected = next(job for job in listener.jobs.values() if job.path.name.endswith("-11"))
+        await until(lambda: disconnected.state.phase == "delivered")
+        self.assertEqual(self.api.documents[-1][2:4], (b"# ASR\n", "Транскрипт встречи может быть неполным."))
+        self.assertEqual((disconnected.path / "asr").read_text(), "1")
+        listener.stop()
+        self.assertEqual(await worker, 0)
+
+    async def test_new_meet_retry_uses_the_same_asr_bytes(self):
+        listener = self.listener()
+        self.api.queue.append(update(1, MEET))
+        self.api.document_errors.extend([500] * 4)
+        with patch.object(telegram, "DELAYS", (.025, .025, .025)):
+            worker = await self.launch(listener)
+            await until(lambda: listener.jobs and next(iter(listener.jobs.values())).state.phase == "failed")
+            job = next(iter(listener.jobs.values()))
+            self.assertEqual(job.state.attempts, 4)
+            self.api.queue.append(update(2, "/retry"))
+            await until(lambda: job.state.phase == "delivered")
+            listener.stop()
+            self.assertEqual(await worker, 0)
+        self.assertEqual((job.path / "asr").read_text(), "1")
+        self.assertEqual([row[2] for row in self.api.documents], [b"# ASR\n"] * 5)
+        self.assertEqual(job.state.attempts, 1)
+
+    async def test_degraded_meet_retry_preserves_status_and_saved_bytes(self):
+        listener = self.listener()
+        self.executor.asr_mode = "diarization_unavailable"
+        self.api.queue.append(update(1, MEET))
+        self.api.document_errors.append(400)
+        worker = await self.launch(listener)
+        await until(lambda: listener.jobs and next(iter(listener.jobs.values())).state.phase == "failed")
+        job = next(iter(listener.jobs.values()))
+        expected = "> Голосовые группы недоступны.\n\n# ASR\n".encode()
+        self.assertEqual((job.folder() / MEET_ASR).read_bytes(), expected)
+        self.api.queue.append(update(2, "/retry"))
+        await until(lambda: job.state.phase == "delivered")
+        listener.stop()
+        self.assertEqual(await worker, 0)
+        self.assertEqual((job.path / "asr").read_text(), "1")
+        self.assertEqual([row[2] for row in self.api.documents], [expected, expected])
+
+    async def test_telemost_retry_reuses_saved_diarization_fallback(self):
+        listener = self.listener()
+        self.executor.asr_mode = "diarization_unavailable"
+        self.api.queue.append(update(1, TELEMOST))
+        self.api.document_errors.append(400)
+        worker = await self.launch(listener)
+        await until(lambda: listener.jobs and next(iter(listener.jobs.values())).state.phase == "failed")
+        job = next(iter(listener.jobs.values()))
+        expected = "> Голосовые группы недоступны.\n\n# ASR\n".encode()
+        self.assertEqual((job.folder() / "transcript.md").read_bytes(), expected)
+        self.api.queue.append(update(2, "/retry"))
+        await until(lambda: job.state.phase == "delivered")
+        listener.stop()
+        self.assertEqual(await worker, 0)
+        self.assertEqual((job.path / "asr").read_text(), "1")
+        self.assertEqual([row[1:3] for row in self.api.documents], [("transcript.md", expected)] * 2)
+
+    async def test_missing_meet_artifact_in_delivery_never_uses_cc(self):
+        listener = self.listener()
+        missing = make_job(listener, 1, "pending", artifact=MEET_ASR)
+        worker = await self.launch(listener)
+        await until(lambda: missing.path in listener.jobs
+                    and listener.jobs[missing.path].state.phase == "failed")
+        self.api.queue.append(update(2, "/retry"))
+        await until(lambda: any("Поставлено" in text for _, text in self.api.messages))
+        await until(lambda: listener.jobs[missing.path].state.phase == "failed")
+        self.assertEqual(self.api.documents, [])
+        self.assertEqual(self.executor.urls, [])
+        self.assertEqual(listener.jobs[missing.path].state.attempts, 0)
+        listener.stop()
+        self.assertEqual(await worker, 0)
 
 
 if __name__ == "__main__":

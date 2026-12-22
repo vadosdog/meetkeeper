@@ -22,8 +22,8 @@ class BrowserRecovery(unittest.TestCase):
         meet = platform == "google_meet"
         adapter, main, profile = (google_meet, google_meet.main, google_meet.PROFILE) if meet else (
             telemost, cli.main, "chrome")
-        url = ("https://meet.google.com/abc-defg-hij" if meet else
-               "https://telemost.yandex.ru/j/123") + "?marker=PRIVATE_URL_TOKEN"
+        url = ("https://meet.google.com/tst-fixt-aaa" if meet else
+               "https://telemost.yandex.ru/j/990") + "?marker=PRIVATE_URL_TOKEN"
         html = Path(__file__).with_name(platform + ".html").read_text()
         open_context, read_room = cli.open_context, adapter.room_snapshot
         event = cli.Journal.event
@@ -94,7 +94,8 @@ class BrowserRecovery(unittest.TestCase):
             self.assertEqual(sum(event["event"] == "entered" for event in events), 1)
             for token in ("PRIVATE_URL_TOKEN", "PRIVATE_CC_TOKEN", "Стенд Первый", "Стенд Второй"):
                 self.assertNotIn(token, console)
-                protected = [event for event in events if event["event"] not in {"speakers"}]
+                private = {"speakers", "speaker_signal"} if token.startswith("Стенд") else set()
+                protected = [event for event in events if event["event"] not in private]
                 self.assertNotIn(token, str(protected))
             sidecar = json.loads((folder / "captions.json").read_text()) if meet else None
             return result, events, rate, pcm, sidecar
@@ -122,11 +123,18 @@ class BrowserRecovery(unittest.TestCase):
 
                 self.assertGreater(tone(pcm[:first], 701), 100)
                 self.assertGreater(tone(pcm[last:], 911), 100)
+                observations = [event for event in events if event["event"] == "speaker_signal"]
+                self.assertTrue(any(event["audio_s"] <= lost["audio_s"] and event["names"] is None
+                                    for event in observations))
+                after = [event["names"] for event in observations
+                         if event["audio_s"] >= end["audio_s"]]
+                self.assertTrue(after)
                 if sidecar:
                     self.assertEqual([reply["name"] for reply in sidecar["replies"]],
                                      ["Стенд Первый", "Стенд Второй"])
                     self.assertEqual([reply["connection"] for reply in sidecar["replies"]], [0, 1])
                 else:
+                    self.assertEqual(after[0], ["Стенд Второй"])
                     changes = [event["names"] for event in events if event["event"] == "speakers"]
                     self.assertEqual(changes, [["Стенд Первый"], None, ["Стенд Второй"]])
 
@@ -235,7 +243,68 @@ class RecoveryStateTest(unittest.TestCase):
             presence.observe.return_value = "participants_left"
             adapter.room_snapshot.return_value = {"speakers": None, "others": 0}
             with patch.object(cli.time, "monotonic", side_effect=clock):
-                return cli.record_room(target, Mock(), Mock(), adapter, None, presence)
+                recorder = Mock()
+                recorder.position.return_value = 0.1
+                return cli.record_room(target, recorder, Mock(), adapter, None, presence)
 
         self.assertEqual(evaluate([True, True], [10, 10, 12.1]), (None, "connection_lost_ui"))
         self.assertEqual(evaluate([True, False], [10, 10, 10.1]), ("participants_left", None))
+
+    def test_telemost_heartbeat_repeats_and_closes_without_captions(self):
+        from playwright.sync_api import Error as BrowserError
+        from unittest.mock import Mock
+
+        target = Mock()
+        target.loss.return_value = None
+        target.leave_requested = False
+        target.page.url = "https://fixture.invalid/room"
+        adapter = Mock()
+        adapter.ended.return_value = adapter.denied_in_room.return_value = False
+        adapter.disconnected.side_effect = [False] * 5 + [True, False]
+        room = {"speakers": ["Ира"], "others": 1}
+        adapter.room_snapshot.side_effect = [room, room, room, BrowserError("private"), room, room]
+        presence = Mock()
+        presence.observe.side_effect = [None, None, None, None, "meeting_ended"]
+        recorder = Mock()
+        recorder.position.side_effect = [0, .1, .4, 1.2, 1.4, 1.5, 1.7, 1.8]
+        stream = io.StringIO()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.record_room(target, recorder, cli.Journal(stream), adapter,
+                                             None, presence), ("meeting_ended", None))
+        observations = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([(row["audio_s"], row["names"]) for row in observations
+                          if row["event"] == "speaker_signal"],
+                         [(.1, ["Ира"]), (1.2, ["Ира"]), (1.4, None), (1.5, ["Ира"]),
+                          (1.7, None), (1.8, ["Ира"])])
+        self.assertEqual([row["names"] for row in observations if row["event"] == "speakers"],
+                         [["Ира"]])
+        self.assertNotIn("Ира", out.getvalue())
+
+    def test_meet_heartbeat_starts_again_after_read_failure(self):
+        from playwright.sync_api import Error as BrowserError
+        from unittest.mock import Mock
+
+        target = Mock()
+        target.loss.return_value = None
+        target.leave_requested = False
+        target.page.url = "https://fixture.invalid/room"
+        adapter = Mock()
+        adapter.ended.return_value = adapter.denied_in_room.return_value = False
+        adapter.disconnected.return_value = False
+        room = {"speakers": [" Ира "], "others": 1}
+        adapter.room_snapshot.side_effect = [room, room, room, BrowserError("private"), room]
+        presence = Mock()
+        presence.observe.side_effect = [None, None, None, "meeting_ended"]
+        recorder = Mock()
+        recorder.position.side_effect = [0, .1, .1, .4, .4, 1.2, 1.2, 1.4, 1.5, 1.5]
+        stream = io.StringIO()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(cli.record_room(target, recorder, cli.Journal(stream), adapter,
+                                             Mock(), presence), ("meeting_ended", None))
+        observations = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual([(row["audio_s"], row["names"]) for row in observations
+                          if row["event"] == "speaker_signal"],
+                         [(.1, ["Ира"]), (1.2, ["Ира"]), (1.4, None), (1.5, ["Ира"])])
+        self.assertNotIn("Ира", out.getvalue())

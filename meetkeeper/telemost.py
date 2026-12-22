@@ -145,15 +145,26 @@ def admit(page, url, rec, journal, args, limit):
 SNAPSHOT = r"""() => {
     const visible = el => el.checkVisibility({opacityProperty: true, visibilityProperty: true}) &&
         el.getClientRects().length > 0;
-    const roots = [...document.querySelectorAll(
-        '[class*="rootStroke_"], [class*="Participant_dominant_"], ' +
-        'div:has(> [class*="avatarWithNameBlock_"]), div:has(> [class*="Participant__inner_"])'
-    )].filter(visible);
-    const names = new Set();
-    for (const tile of roots) {
-        if (!tile.matches('[class*="rootStroke_"], [class*="Participant_dominant_"]')) continue;
-        const label = tile.querySelector('[class*="TextName_"][title]');
-        names.add(label?.title.trim() || null);
+    const active = '[class*="rootStroke_"], [class*="Participant_dominant_"]';
+    const structural = 'div:has(> [class*="avatarWithNameBlock_"]), ' +
+        'div:has(> [class*="Participant__inner_"])';
+    const roots = [...document.querySelectorAll(active + ', ' + structural)].filter(visible);
+    const tiles = new Set(roots.filter(tile => tile.matches(active))
+        .map(tile => tile.closest(structural) || tile));
+    const observations = new Map();
+    for (const tile of tiles) {
+        const labels = [...tile.querySelectorAll('[class*="TextName_"]')]
+            .filter(label => label.closest(structural) === (tile.matches(structural) ? tile : null));
+        const owned = labels.filter(label => {
+            for (let node = label.parentElement; node !== tile; node = node.parentElement) {
+                if (tiles.has(node)) return false;
+            }
+            return true;
+        });
+        // Два вложенных признака одной плитки могут указывать на один элемент подписи.
+        const label = owned.length === 1 ? owned[0] :
+            owned.length === 0 && labels.length === 1 ? labels[0] : null;
+        observations.set(label || tile, label?.title.trim() || null);
     }
     const counts = new Set();
     for (const el of document.querySelectorAll('[data-testid="participants-button"] [class*="badge_"]')) {
@@ -162,7 +173,7 @@ SNAPSHOT = r"""() => {
         if (/^\d+$/.test(digits)) counts.add(Number(digits));
     }
     const total = counts.size === 1 ? [...counts][0] : null;
-    return {others: total > 0 ? total - 1 : null, speakers: roots.length ? [...names].sort() : null};
+    return {others: total > 0 ? total - 1 : null, speakers: roots.length ? [...observations.values()].sort() : null};
 }"""
 
 

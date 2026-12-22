@@ -22,6 +22,8 @@ INHIBIT_HELPER = "import sys; print('ready', flush=True); sys.stdin.buffer.read(
 PHASES = {"starting", "waiting", "recording", "reconnecting", "stopping", "asr",
           "pending", "failed", "delivered", "interrupted"}
 PRODUCING = {"starting", "waiting", "recording", "reconnecting", "stopping", "asr"}
+TRANSCRIPT = "transcript.md"
+MEET_ASR = "transcript-gigaam.md"
 
 
 def diagnostic(code):
@@ -70,6 +72,7 @@ class State:
     due: float = 0
     partial: bool = False
     rate_until: float = 0
+    artifact: str = TRANSCRIPT
 
 
 class Job:
@@ -100,6 +103,8 @@ class Job:
             return None
         state = State(**json.loads(file.read_text(encoding="utf-8")))
         if (state.owner == owner and state.platform in {"meet", "telemost"}
+                and (state.artifact == TRANSCRIPT
+                     or state.platform == "meet" and state.artifact == MEET_ASR)
                 and state.phase in PHASES and type(state.attempts) is int
                 and 0 <= state.attempts <= 4 and type(state.partial) is bool
                 and all(type(value) in {int, float} and math.isfinite(value) and value >= 0
@@ -118,7 +123,7 @@ class Job:
 
     def transcript(self):
         folder = self.folder()
-        file = folder / "transcript.md" if folder else None
+        file = folder / self.state.artifact if folder else None
         return file if file and regular(file, nonempty=True) else None
 
     def producer(self):
@@ -181,12 +186,18 @@ class Events:
                     yield event
 
 
-def has_audio(folder):
+def has_audio(folder, *, complete=False):
     if not folder or not regular(folder / "events.jsonl") or not regular(folder / "audio.wav"):
         return False
     try:
         with wave.open(str(folder / "audio.wav")) as audio:
-            return audio.getnframes() > 0 and bool(audio.readframes(1))
+            frames = audio.getnframes()
+            if not frames:
+                return False
+            if complete:
+                audio.setpos(frames - 1)
+                return len(audio.readframes(1)) == audio.getnchannels() * audio.getsampwidth()
+            return bool(audio.readframes(1))
     except (OSError, EOFError, wave.Error):
         return False
 
@@ -395,9 +406,10 @@ class Executor:
         with suppress(BrokenPipeError, ConnectionResetError):
             process.stdin.write(command)
 
-    async def asr(self, folder, fd):
+    async def asr(self, folder, fd, *, meet_output=None):
+        extra = ("--platform", "google_meet", "--output", str(meet_output)) if meet_output else ()
         process = await self.spawn(str(self.asr_python), "-m", "meetkeeper.transcribe",
-                                   str(folder), "--models", str(self.models), pass_fds=(fd,))
+                                   str(folder), "--models", str(self.models), *extra, pass_fds=(fd,))
         try:
             return await process.wait()
         finally:

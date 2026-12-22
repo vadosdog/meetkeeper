@@ -17,7 +17,7 @@ import wave
 from urllib.parse import urlsplit
 
 from . import telemost
-from .audio import AudioError, Recorder, virtual_sink
+from .audio import AudioError, Recorder, stream_env, virtual_sink
 from .connection import (BrowserError, BudgetExpired, CONFIRM_SECONDS, MAX_ATTEMPTS,
                          RECOVERY_SECONDS, Target, safe_exception, timeout)
 from .telemost import Presence
@@ -50,12 +50,12 @@ def profile_lock(path):
 
 
 def open_context(pw, path, chrome, sink=None, *, extra_ignored_browser_args=(), deadline=float("inf")):
-    env = os.environ.copy()
+    env = stream_env(sink, "playback") if sink else os.environ.copy()
     if sink:
         env["PULSE_SINK"] = sink
     try:
         return pw.chromium.launch_persistent_context(
-            str(path), executable_path=chrome, headless=False, env=env, locale="ru-RU",
+            str(path.resolve()), executable_path=chrome, headless=False, env=env, locale="ru-RU",
             args=["--use-fake-device-for-media-stream", "--autoplay-policy=no-user-gesture-required"],
             ignore_default_args=["--mute-audio", *extra_ignored_browser_args],
             handle_sigint=False, handle_sigterm=False, timeout=timeout(deadline, 30))
@@ -88,16 +88,31 @@ class Journal:
 def record_room(target, rec, journal, adapter, collector, presence):
     page = target.page
     previous_names = previous_count = object()
+    signal_state = object()
+    signal_at = None
     room_failure = caption_failure = None
     last_caption = rec.position()
     disconnect_since = None
     departure_since = None
+
+    def speaker_signal(names, observed):
+        nonlocal signal_state, signal_at
+        if observed is None:
+            return
+        if names is not None:
+            names = sorted(" ".join(name.split()) for name in names) if all(
+                isinstance(name, str) and name.strip() for name in names) else None
+        if names != signal_state or signal_at is None or observed - signal_at >= 1:
+            journal.event("speaker_signal", names=names, audio_s=observed)
+            signal_state, signal_at = names, observed
+
     while True:
         journal.phase = "audio"
         rec.check()
         journal.phase = "room"
         connection = target.loss()
         if connection:
+            speaker_signal(None, rec.position())
             return ("manual_stop", None) if target.leave_requested else (None, connection)
         try:
             if adapter.ended(page):
@@ -108,6 +123,7 @@ def record_room(target, rec, journal, adapter, collector, presence):
             if adapter.denied_in_room(page):
                 return "admission_denied", None
             if page.url in {"about:blank", "chrome-error://chromewebdata/"} or adapter.disconnected(page):
+                speaker_signal(None, rec.position())
                 disconnect_since = disconnect_since or time.monotonic()
                 if time.monotonic() - disconnect_since >= CONFIRM_SECONDS:
                     return ("manual_stop", None) if target.leave_requested else (None, "connection_lost_ui")
@@ -115,6 +131,7 @@ def record_room(target, rec, journal, adapter, collector, presence):
                 continue
             disconnect_since = None
             state = adapter.room_snapshot(page)
+            observed = rec.position()
             if target.leave_requested:
                 if not adapter.room_visible(page, state):
                     return "manual_stop", None
@@ -126,6 +143,7 @@ def record_room(target, rec, journal, adapter, collector, presence):
         except BrowserError as exc:
             if target.loss():
                 continue
+            speaker_signal(None, rec.position())
             code = safe_exception(exc)
             if code != room_failure:
                 journal.event("room_read_failed", phase="room", code="room_read_failed",
@@ -137,8 +155,8 @@ def record_room(target, rec, journal, adapter, collector, presence):
                 time.sleep(0.1)
             continue
 
+        speaker_signal(state["speakers"], observed)
         if state["speakers"] != previous_names:
-            # В Google Meet метки плиток не используются в ретранскрипте.
             journal.event("speakers", names=state["speakers"])
             previous_names = state["speakers"]
         if state["others"] != previous_count:
@@ -292,7 +310,8 @@ def logged_run(journal, audio):
         journal.reason = "error"
         phase = "audio" if isinstance(exc, AudioError) else journal.failure or journal.phase
         code = exc.code if isinstance(exc, AudioError) else f"{phase}_failed"
-        journal.event("run_failed", phase=phase, code=code, exception=safe_exception(exc))
+        details = exc.details if isinstance(exc, AudioError) else {}
+        journal.event("run_failed", phase=phase, code=code, exception=safe_exception(exc), **details)
         raise
     finally:
         duration = None
@@ -362,7 +381,7 @@ def main(argv=None, *, platform="Яндекс Телемост", parse_link=link
             if journal:
                 journal.phase = "audio"
             sink = run.enter_context(virtual_sink()) if args.url else None
-            rec = run.enter_context(Recorder(sink)) if sink else None
+            rec = run.enter_context(Recorder(sink, profile)) if sink else None
             if journal:
                 journal.recorder = rec
                 journal.phase = "browser"
